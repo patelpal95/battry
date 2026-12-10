@@ -1,0 +1,1161 @@
+import { PaymentDirection, PaymentMethod, SaleChannel } from '@prisma/client';
+import { Router } from 'express';
+import { USER_ROLES } from '@batterypro/shared';
+import { prisma } from '../lib/prisma';
+import {
+  authenticateToken,
+  requireRole,
+  type AuthenticatedRequest,
+} from '../middleware/auth';
+import {
+  HttpError,
+  addMonths,
+  asyncHandler,
+  generateDocNumber,
+  generatePermanentQrId,
+} from '../utils/codes';
+
+const operationsRouter = Router();
+
+// Suppliers
+operationsRouter.get(
+  '/suppliers',
+  authenticateToken,
+  requireRole(USER_ROLES.ADMIN, USER_ROLES.STAFF),
+  asyncHandler(async (_req, res) => {
+    const suppliers = await prisma.supplier.findMany({
+      orderBy: { name: 'asc' },
+      include: { _count: { select: { purchases: true } } },
+    });
+    res.json({ success: true, data: suppliers });
+  }),
+);
+
+operationsRouter.post(
+  '/suppliers',
+  authenticateToken,
+  requireRole(USER_ROLES.ADMIN),
+  asyncHandler(async (req, res) => {
+    const name = String(req.body?.name ?? '').trim();
+    const code = String(req.body?.code ?? '').trim().toUpperCase();
+    const phone = String(req.body?.phone ?? '').trim();
+
+    if (!name || !code || !phone) {
+      throw new HttpError(400, 'Supplier name, code, and phone are required');
+    }
+
+    const supplier = await prisma.supplier.create({
+      data: {
+        name,
+        code,
+        phone,
+        email: req.body?.email ? String(req.body.email).trim() : null,
+        address: req.body?.address ? String(req.body.address).trim() : null,
+        gstNumber: req.body?.gstNumber ? String(req.body.gstNumber).trim().toUpperCase() : null,
+      },
+    });
+    res.status(201).json({ success: true, data: supplier });
+  }),
+);
+
+// Purchases (Creates unique serial units + permanent QR IDs & increments shop stock)
+operationsRouter.get(
+  '/purchases',
+  authenticateToken,
+  requireRole(USER_ROLES.ADMIN, USER_ROLES.STAFF),
+  asyncHandler(async (_req, res) => {
+    const purchases = await prisma.purchase.findMany({
+      orderBy: { purchasedAt: 'desc' },
+      take: 50,
+      include: {
+        supplier: true,
+        createdBy: { select: { id: true, fullName: true } },
+        payments: true,
+        items: {
+          include: {
+            product: { include: { company: true } },
+            units: { select: { id: true, serialNumber: true, qrCodeId: true, status: true, warrantyMonths: true } },
+          },
+        },
+      },
+    });
+    res.json({ success: true, data: purchases });
+  }),
+);
+
+operationsRouter.post(
+  '/purchases',
+  authenticateToken,
+  requireRole(USER_ROLES.ADMIN),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const supplierId = String(req.body?.supplierId ?? '');
+    const items = Array.isArray(req.body?.items) ? req.body.items : [];
+    const paidAmount = Math.max(0, Number(req.body?.paidAmount ?? 0));
+    const rawMethod = String(req.body?.paymentMethod ?? 'BANK_TRANSFER').toUpperCase();
+    const paymentMethod: PaymentMethod = ['CASH', 'UPI', 'CARD', 'BANK_TRANSFER'].includes(rawMethod)
+      ? (rawMethod as PaymentMethod)
+      : 'BANK_TRANSFER';
+    const paymentReference = req.body?.paymentReference
+      ? String(req.body.paymentReference).trim()
+      : null;
+    const purchasedAt = req.body?.purchasedAt ? new Date(String(req.body.purchasedAt)) : new Date();
+    const notes = req.body?.notes ? String(req.body.notes).trim() : null;
+
+    if (Number.isNaN(purchasedAt.getTime())) {
+      throw new HttpError(400, 'Invalid purchasedAt date');
+    }
+
+    if (!supplierId || items.length === 0) {
+      throw new HttpError(400, 'supplierId and at least one purchase item are required');
+    }
+
+    const created = await prisma.$transaction(async (tx) => {
+      const supplier = await tx.supplier.findUnique({ where: { id: supplierId } });
+      if (!supplier) {
+        throw new HttpError(404, 'Supplier not found');
+      }
+
+      let totalAmount = 0;
+      const preparedItems: Array<{
+        productId: string;
+        quantity: number;
+        warrantyMonths: number;
+        unitCost: number;
+        lineTotal: number;
+        serialNumbers: string[];
+      }> = [];
+
+      const seenSerials = new Set<string>();
+
+      for (const rawItem of items) {
+        const productId = String(rawItem?.productId ?? '');
+        const serialNumbers: string[] = Array.isArray(rawItem?.serialNumbers)
+          ? rawItem.serialNumbers.map((s: unknown) => String(s).trim().toUpperCase()).filter(Boolean)
+          : [];
+
+        if (!productId || serialNumbers.length === 0) {
+          throw new HttpError(400, 'Each purchase item requires productId and serialNumbers[]');
+        }
+
+        for (const sn of serialNumbers) {
+          if (seenSerials.has(sn)) {
+            throw new HttpError(400, `Duplicate serial number in request: ${sn}`);
+          }
+          seenSerials.add(sn);
+        }
+
+        const product = await tx.batteryProduct.findUnique({ where: { id: productId } });
+        if (!product) {
+          throw new HttpError(404, `Battery product not found: ${productId}`);
+        }
+
+        const unitCost =
+          rawItem?.unitCost !== undefined ? Number(rawItem.unitCost) : Number(product.purchasePrice);
+        if (Number.isNaN(unitCost) || unitCost < 0) {
+          throw new HttpError(400, 'Invalid unitCost');
+        }
+
+        const rawWarranty =
+          rawItem?.warrantyMonths !== undefined
+            ? Number(rawItem.warrantyMonths)
+            : req.body?.warrantyMonths !== undefined
+              ? Number(req.body.warrantyMonths)
+              : product.warrantyMonths;
+        if (!Number.isInteger(rawWarranty) || rawWarranty <= 0 || rawWarranty > 120) {
+          throw new HttpError(400, 'Warranty time limit must be between 1 and 120 months');
+        }
+
+        const quantity = serialNumbers.length;
+        const lineTotal = unitCost * quantity;
+        totalAmount += lineTotal;
+
+        preparedItems.push({
+          productId,
+          quantity,
+          warrantyMonths: rawWarranty,
+          unitCost,
+          lineTotal,
+          serialNumbers,
+        });
+      }
+
+      const existingSerials = await tx.batteryUnit.findMany({
+        where: { serialNumber: { in: Array.from(seenSerials) } },
+        select: { serialNumber: true },
+      });
+      if (existingSerials.length > 0) {
+        throw new HttpError(
+          409,
+          `Serial number(s) already exist: ${existingSerials.map((u) => u.serialNumber).join(', ')}`,
+        );
+      }
+
+      const purchase = await tx.purchase.create({
+        data: {
+          purchaseNumber: generateDocNumber('PUR'),
+          supplierId,
+          createdById: req.user!.userId,
+          totalAmount,
+          paidAmount,
+          paymentMethod,
+          paymentReference,
+          purchasedAt,
+          notes,
+        },
+      });
+
+      for (const item of preparedItems) {
+        const purchaseItem = await tx.purchaseItem.create({
+          data: {
+            purchaseId: purchase.id,
+            productId: item.productId,
+            quantity: item.quantity,
+            warrantyMonths: item.warrantyMonths,
+            unitCost: item.unitCost,
+            lineTotal: item.lineTotal,
+          },
+        });
+
+        for (const serialNumber of item.serialNumbers) {
+          await tx.batteryUnit.create({
+            data: {
+              serialNumber,
+              qrCodeId: generatePermanentQrId(serialNumber),
+              productId: item.productId,
+              warrantyMonths: item.warrantyMonths,
+              purchaseItemId: purchaseItem.id,
+              status: 'IN_SHOP_STOCK',
+              locationType: 'SHOP',
+            },
+          });
+        }
+
+        await tx.batteryProduct.update({
+          where: { id: item.productId },
+          data: { shopStockQty: { increment: item.quantity } },
+        });
+      }
+
+      if (paidAmount > 0) {
+        await tx.payment.create({
+          data: {
+            paymentNumber: generateDocNumber('PAY'),
+            direction: 'SUPPLIER_PAYMENT',
+            amount: paidAmount,
+            method: paymentMethod,
+            referenceNo: paymentReference,
+            notes: `Initial payment for ${purchase.purchaseNumber}`,
+            purchaseId: purchase.id,
+            supplierId,
+            recordedById: req.user!.userId,
+            paidAt: purchasedAt,
+          },
+        });
+      }
+
+      const unpaid = Math.max(0, totalAmount - paidAmount);
+      if (unpaid > 0) {
+        await tx.supplier.update({
+          where: { id: supplierId },
+          data: { outstandingPayable: { increment: unpaid } },
+        });
+      }
+
+      return tx.purchase.findUnique({
+        where: { id: purchase.id },
+        include: {
+          supplier: true,
+          items: { include: { product: true, units: true } },
+        },
+      });
+    });
+
+    res.status(201).json({ success: true, data: created });
+  }),
+);
+
+// Dealers & Dealer Stock Transfers (NEVER starts warranty!)
+operationsRouter.get(
+  '/dealers',
+  authenticateToken,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const where =
+      req.user!.role === USER_ROLES.DEALER && req.user!.dealerId
+        ? { id: req.user!.dealerId }
+        : {};
+
+    const dealers = await prisma.dealer.findMany({
+      where,
+      orderBy: { name: 'asc' },
+      include: {
+        stocks: { include: { product: { include: { company: true } } } },
+        _count: { select: { sales: true, transfers: true } },
+      },
+    });
+    res.json({ success: true, data: dealers });
+  }),
+);
+
+operationsRouter.post(
+  '/dealers',
+  authenticateToken,
+  requireRole(USER_ROLES.ADMIN),
+  asyncHandler(async (req, res) => {
+    const name = String(req.body?.name ?? '').trim();
+    const code = String(req.body?.code ?? '').trim().toUpperCase();
+    const phone = String(req.body?.phone ?? '').trim();
+
+    if (!name || !code || !phone) {
+      throw new HttpError(400, 'Dealer name, code, and phone are required');
+    }
+
+    const dealer = await prisma.dealer.create({
+      data: {
+        name,
+        code,
+        phone,
+        email: req.body?.email ? String(req.body.email).trim() : null,
+        address: req.body?.address ? String(req.body.address).trim() : null,
+        creditLimit: Number(req.body?.creditLimit ?? 0),
+      },
+    });
+    res.status(201).json({ success: true, data: dealer });
+  }),
+);
+
+operationsRouter.get(
+  '/dealers/:id/transfers',
+  authenticateToken,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const dealerId = String(req.params.id);
+    if (req.user!.role === USER_ROLES.DEALER && req.user!.dealerId !== dealerId) {
+      throw new HttpError(403, 'Access denied to another dealer transfers');
+    }
+
+    const transfers = await prisma.dealerTransfer.findMany({
+      where: { dealerId },
+      orderBy: { transferredAt: 'desc' },
+      include: {
+        items: {
+          include: {
+            product: true,
+            units: { select: { id: true, serialNumber: true, qrCodeId: true, status: true } },
+          },
+        },
+      },
+    });
+    res.json({ success: true, data: transfers });
+  }),
+);
+
+operationsRouter.post(
+  '/dealers/:id/transfers',
+  authenticateToken,
+  requireRole(USER_ROLES.ADMIN, USER_ROLES.STAFF),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const dealerId = String(req.params.id);
+    const serialNumbers: string[] = Array.isArray(req.body?.serialNumbers)
+      ? req.body.serialNumbers.map((s: unknown) => String(s).trim().toUpperCase()).filter(Boolean)
+      : [];
+    const notes = req.body?.notes ? String(req.body.notes).trim() : null;
+
+    if (serialNumbers.length === 0) {
+      throw new HttpError(400, 'At least one battery serialNumber is required for transfer');
+    }
+
+    const transfer = await prisma.$transaction(async (tx) => {
+      const dealer = await tx.dealer.findUnique({ where: { id: dealerId } });
+      if (!dealer) {
+        throw new HttpError(404, 'Dealer not found');
+      }
+
+      const units = await tx.batteryUnit.findMany({
+        where: { serialNumber: { in: serialNumbers } },
+        include: { product: true },
+      });
+
+      if (units.length !== serialNumbers.length) {
+        throw new HttpError(404, 'One or more serial numbers were not found');
+      }
+
+      for (const unit of units) {
+        if (unit.status !== 'IN_SHOP_STOCK' || unit.locationType !== 'SHOP') {
+          throw new HttpError(
+            400,
+            `Unit ${unit.serialNumber} is not available in shop stock (current status: ${unit.status})`,
+          );
+        }
+      }
+
+      // Group units by productId
+      const grouped = new Map<string, typeof units>();
+      for (const unit of units) {
+        const list = grouped.get(unit.productId) ?? [];
+        list.push(unit);
+        grouped.set(unit.productId, list);
+      }
+
+      let totalAmount = 0;
+      for (const [productId, groupUnits] of grouped.entries()) {
+        const product = groupUnits[0].product;
+        if (product.shopStockQty < groupUnits.length) {
+          throw new HttpError(
+            400,
+            `Insufficient shop stock for ${product.name}. Available: ${product.shopStockQty}, requested: ${groupUnits.length}`,
+          );
+        }
+        totalAmount += Number(product.wholesalePrice) * groupUnits.length;
+        void productId;
+      }
+
+      const createdTransfer = await tx.dealerTransfer.create({
+        data: {
+          transferNumber: generateDocNumber('TRF'),
+          dealerId,
+          createdById: req.user!.userId,
+          totalAmount,
+          notes,
+        },
+      });
+
+      for (const [productId, groupUnits] of grouped.entries()) {
+        const unitPrice = Number(groupUnits[0].product.wholesalePrice);
+        const qty = groupUnits.length;
+
+        const transferItem = await tx.dealerTransferItem.create({
+          data: {
+            transferId: createdTransfer.id,
+            productId,
+            quantity: qty,
+            unitPrice,
+            lineTotal: unitPrice * qty,
+          },
+        });
+
+        await tx.batteryUnit.updateMany({
+          where: { id: { in: groupUnits.map((u) => u.id) } },
+          data: {
+            status: 'WITH_DEALER',
+            locationType: 'DEALER',
+            dealerId,
+            transferItemId: transferItem.id,
+            transferredToDealerAt: new Date(),
+          },
+        });
+
+        await tx.batteryProduct.update({
+          where: { id: productId },
+          data: { shopStockQty: { decrement: qty } },
+        });
+
+        await tx.dealerStock.upsert({
+          where: { dealerId_productId: { dealerId, productId } },
+          update: { quantity: { increment: qty } },
+          create: { dealerId, productId, quantity: qty },
+        });
+      }
+
+      await tx.dealer.update({
+        where: { id: dealerId },
+        data: { outstandingBalance: { increment: totalAmount } },
+      });
+
+      return tx.dealerTransfer.findUnique({
+        where: { id: createdTransfer.id },
+        include: {
+          dealer: true,
+          items: { include: { product: true, units: true } },
+        },
+      });
+    });
+
+    res.status(201).json({ success: true, data: transfer });
+  }),
+);
+
+// Customers
+operationsRouter.get(
+  '/customers',
+  authenticateToken,
+  asyncHandler(async (req, res) => {
+    const q = req.query.q ? String(req.query.q).trim() : '';
+    const customers = await prisma.customer.findMany({
+      where: q
+        ? {
+            OR: [
+              { fullName: { contains: q, mode: 'insensitive' } },
+              { phone: { contains: q, mode: 'insensitive' } },
+              { vehicleNumber: { contains: q, mode: 'insensitive' } },
+            ],
+          }
+        : undefined,
+      orderBy: { createdAt: 'desc' },
+      take: 100,
+      include: { _count: { select: { sales: true, warranties: true } } },
+    });
+    res.json({ success: true, data: customers });
+  }),
+);
+
+operationsRouter.post(
+  '/customers',
+  authenticateToken,
+  asyncHandler(async (req, res) => {
+    const fullName = String(req.body?.fullName ?? '').trim();
+    const phone = String(req.body?.phone ?? '').trim();
+
+    if (!fullName || !phone) {
+      throw new HttpError(400, 'Customer fullName and phone are required');
+    }
+
+    const email = req.body?.email ? String(req.body.email).trim() : undefined;
+    const address = req.body?.address ? String(req.body.address).trim() : undefined;
+    const vehicleNumber = req.body?.vehicleNumber
+      ? String(req.body.vehicleNumber).trim().toUpperCase()
+      : undefined;
+
+    const customer = await prisma.customer.upsert({
+      where: { phone },
+      update: {
+        fullName,
+        ...(email !== undefined ? { email } : {}),
+        ...(address !== undefined ? { address } : {}),
+        ...(vehicleNumber !== undefined ? { vehicleNumber } : {}),
+      },
+      create: {
+        fullName,
+        phone,
+        email: email ?? null,
+        address: address ?? null,
+        vehicleNumber: vehicleNumber ?? null,
+      },
+      include: { _count: { select: { sales: true, warranties: true } } },
+    });
+    res.status(201).json({ success: true, data: customer });
+  }),
+);
+
+// Sales & Invoices (Deducts shop or dealer stock with negative-stock guard + STARTS warranty!)
+operationsRouter.get(
+  '/sales',
+  authenticateToken,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const where =
+      req.user!.role === USER_ROLES.DEALER && req.user!.dealerId
+        ? { dealerId: req.user!.dealerId }
+        : {};
+
+    const sales = await prisma.sale.findMany({
+      where,
+      orderBy: { soldAt: 'desc' },
+      take: 50,
+      include: {
+        customer: true,
+        dealer: { select: { id: true, name: true, code: true } },
+        soldByUser: { select: { id: true, fullName: true, role: true } },
+        items: {
+          include: {
+            product: { include: { company: true } },
+            units: { select: { id: true, serialNumber: true, qrCodeId: true } },
+          },
+        },
+        warranties: true,
+        invoice: true,
+        payments: true,
+      },
+    });
+    res.json({ success: true, data: sales });
+  }),
+);
+
+operationsRouter.post(
+  '/sales',
+  authenticateToken,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const customerIdInput = req.body?.customerId ? String(req.body.customerId).trim() : '';
+    const inlineCustomer =
+      req.body?.customer && typeof req.body.customer === 'object' ? req.body.customer : null;
+    const serialNumbers: string[] = Array.isArray(req.body?.serialNumbers)
+      ? req.body.serialNumbers.map((s: unknown) => String(s).trim().toUpperCase()).filter(Boolean)
+      : [];
+    const discount = Math.max(0, Number(req.body?.discount ?? 0));
+    const taxPercent =
+      req.body?.taxPercent !== undefined && String(req.body.taxPercent).trim() !== ''
+        ? Math.min(100, Math.max(0, Number(req.body.taxPercent)))
+        : undefined;
+    const taxAmountInput = Math.max(0, Number(req.body?.taxAmount ?? 0));
+    const paidAmountInput = req.body?.paidAmount !== undefined ? Number(req.body.paidAmount) : undefined;
+    const rawSaleMethod = String(req.body?.paymentMethod ?? 'CASH').toUpperCase();
+    const paymentMethod: PaymentMethod = ['CASH', 'UPI', 'CARD', 'BANK_TRANSFER'].includes(
+      rawSaleMethod,
+    )
+      ? (rawSaleMethod as PaymentMethod)
+      : 'CASH';
+    const paymentReference = req.body?.paymentReference
+      ? String(req.body.paymentReference).trim()
+      : null;
+    const soldAtInput = req.body?.soldAt ? new Date(String(req.body.soldAt)) : new Date();
+    const notes = req.body?.notes ? String(req.body.notes).trim() : null;
+    const ownerWarrantyMonths =
+      user.role === USER_ROLES.ADMIN &&
+      req.body?.warrantyMonths !== undefined &&
+      String(req.body.warrantyMonths).trim() !== ''
+        ? Number(req.body.warrantyMonths)
+        : undefined;
+
+    if (Number.isNaN(soldAtInput.getTime())) {
+      throw new HttpError(400, 'Invalid bill date');
+    }
+
+    if (taxPercent !== undefined && Number.isNaN(taxPercent)) {
+      throw new HttpError(400, 'Invalid tax percentage');
+    }
+
+    if (
+      ownerWarrantyMonths !== undefined &&
+      (!Number.isInteger(ownerWarrantyMonths) || ownerWarrantyMonths <= 0 || ownerWarrantyMonths > 120)
+    ) {
+      throw new HttpError(400, 'Warranty time limit must be between 1 and 120 months');
+    }
+
+    if ((!customerIdInput && !inlineCustomer) || serialNumbers.length === 0) {
+      throw new HttpError(
+        400,
+        'Customer details (or customerId) and at least one battery serialNumber are required',
+      );
+    }
+
+    const isDealerSale = user.role === USER_ROLES.DEALER;
+    if (isDealerSale && !user.dealerId) {
+      throw new HttpError(403, 'Dealer account is not linked to a dealer record');
+    }
+
+    const saleChannel: SaleChannel = isDealerSale ? 'DEALER_RETAIL' : 'SHOP_RETAIL';
+
+    const createdSale = await prisma.$transaction(async (tx) => {
+      let customer = customerIdInput
+        ? await tx.customer.findUnique({ where: { id: customerIdInput } })
+        : null;
+
+      if (!customer && inlineCustomer) {
+        const fullName = String(inlineCustomer.fullName ?? '').trim();
+        const phone = String(inlineCustomer.phone ?? '').trim();
+        if (!fullName || !phone) {
+          throw new HttpError(400, 'Customer fullName and phone are required');
+        }
+        const email = inlineCustomer.email ? String(inlineCustomer.email).trim() : undefined;
+        const address = inlineCustomer.address ? String(inlineCustomer.address).trim() : undefined;
+        const vehicleNumber = inlineCustomer.vehicleNumber
+          ? String(inlineCustomer.vehicleNumber).trim().toUpperCase()
+          : undefined;
+
+        customer = await tx.customer.upsert({
+          where: { phone },
+          update: {
+            fullName,
+            ...(email !== undefined ? { email } : {}),
+            ...(address !== undefined ? { address } : {}),
+            ...(vehicleNumber !== undefined ? { vehicleNumber } : {}),
+          },
+          create: {
+            fullName,
+            phone,
+            email: email ?? null,
+            address: address ?? null,
+            vehicleNumber: vehicleNumber ?? null,
+          },
+        });
+      }
+
+      if (!customer) {
+        throw new HttpError(404, 'Customer not found');
+      }
+      const customerId = customer.id;
+
+      const units = await tx.batteryUnit.findMany({
+        where: { serialNumber: { in: serialNumbers } },
+        include: { product: true },
+      });
+
+      if (units.length !== serialNumbers.length) {
+        throw new HttpError(404, 'One or more battery serial numbers were not found');
+      }
+
+      for (const unit of units) {
+        if (isDealerSale) {
+          if (unit.status !== 'WITH_DEALER' || unit.dealerId !== user.dealerId) {
+            throw new HttpError(
+              400,
+              `Unit ${unit.serialNumber} is not in your dealer stock (status: ${unit.status})`,
+            );
+          }
+        } else if (unit.status !== 'IN_SHOP_STOCK' || unit.locationType !== 'SHOP') {
+          throw new HttpError(
+            400,
+            `Unit ${unit.serialNumber} is not available in shop stock (status: ${unit.status})`,
+          );
+        }
+      }
+
+      const grouped = new Map<string, typeof units>();
+      for (const unit of units) {
+        const list = grouped.get(unit.productId) ?? [];
+        list.push(unit);
+        grouped.set(unit.productId, list);
+      }
+
+      let subtotal = 0;
+      for (const [productId, groupUnits] of grouped.entries()) {
+        const product = groupUnits[0].product;
+        if (isDealerSale) {
+          const dealerStock = await tx.dealerStock.findUnique({
+            where: { dealerId_productId: { dealerId: user.dealerId!, productId } },
+          });
+          if (!dealerStock || dealerStock.quantity < groupUnits.length) {
+            throw new HttpError(
+              400,
+              `Insufficient dealer stock for ${product.name}. Available: ${dealerStock?.quantity ?? 0}`,
+            );
+          }
+        } else if (product.shopStockQty < groupUnits.length) {
+          throw new HttpError(
+            400,
+            `Insufficient shop stock for ${product.name}. Available: ${product.shopStockQty}`,
+          );
+        }
+        subtotal += Number(product.retailPrice) * groupUnits.length;
+      }
+
+      const taxableValue = Math.max(0, subtotal - discount);
+      const taxAmount =
+        taxPercent !== undefined
+          ? Number(((taxableValue * taxPercent) / 100).toFixed(2))
+          : taxAmountInput;
+      const totalAmount = Number((taxableValue + taxAmount).toFixed(2));
+      const paidAmount =
+        paidAmountInput !== undefined ? Math.min(totalAmount, Math.max(0, paidAmountInput)) : totalAmount;
+      const paymentStatus =
+        paidAmount >= totalAmount ? 'PAID' : paidAmount > 0 ? 'PARTIAL' : 'UNPAID';
+
+      const invoiceNumber = generateDocNumber('INV');
+      const soldAt = soldAtInput;
+
+      const sale = await tx.sale.create({
+        data: {
+          invoiceNumber,
+          saleChannel,
+          customerId,
+          dealerId: isDealerSale ? user.dealerId! : null,
+          soldByUserId: user.userId,
+          subtotal,
+          discount,
+          taxAmount,
+          totalAmount,
+          paidAmount,
+          paymentStatus,
+          paymentMethod,
+          paymentReference,
+          notes,
+          soldAt,
+        },
+      });
+
+      await tx.invoice.create({
+        data: {
+          invoiceNumber,
+          saleId: sale.id,
+          issuedAt: soldAt,
+          notes,
+        },
+      });
+
+      for (const [productId, groupUnits] of grouped.entries()) {
+        const product = groupUnits[0].product;
+        const unitPrice = Number(product.retailPrice);
+        const qty = groupUnits.length;
+
+        const saleItem = await tx.saleItem.create({
+          data: {
+            saleId: sale.id,
+            productId,
+            quantity: qty,
+            unitPrice,
+            lineTotal: unitPrice * qty,
+          },
+        });
+
+        for (const unit of groupUnits) {
+          const durationMonths = ownerWarrantyMonths ?? unit.warrantyMonths ?? product.warrantyMonths;
+
+          await tx.batteryUnit.update({
+            where: { id: unit.id },
+            data: {
+              status: 'SOLD_TO_CUSTOMER',
+              locationType: 'CUSTOMER',
+              saleItemId: saleItem.id,
+              warrantyMonths: durationMonths,
+              soldAt,
+            },
+          });
+
+          // Retail sale to final customer STARTS warranty using owner/product limit!
+          await tx.warranty.create({
+            data: {
+              warrantyNumber: generateDocNumber('WRN'),
+              batteryUnitId: unit.id,
+              customerId,
+              productId,
+              saleId: sale.id,
+              startDate: soldAt,
+              endDate: addMonths(soldAt, durationMonths),
+              durationMonths,
+              status: 'ACTIVE',
+            },
+          });
+        }
+
+        if (isDealerSale) {
+          await tx.dealerStock.update({
+            where: { dealerId_productId: { dealerId: user.dealerId!, productId } },
+            data: { quantity: { decrement: qty } },
+          });
+        } else {
+          await tx.batteryProduct.update({
+            where: { id: productId },
+            data: { shopStockQty: { decrement: qty } },
+          });
+        }
+      }
+
+      if (paidAmount > 0) {
+        await tx.payment.create({
+          data: {
+            paymentNumber: generateDocNumber('PAY'),
+            direction: 'CUSTOMER_PAYMENT',
+            amount: paidAmount,
+            method: paymentMethod,
+            referenceNo: paymentReference,
+            saleId: sale.id,
+            recordedById: user.userId,
+            paidAt: soldAt,
+          },
+        });
+      }
+
+      return tx.sale.findUnique({
+        where: { id: sale.id },
+        include: {
+          customer: true,
+          dealer: true,
+          invoice: true,
+          payments: true,
+          items: { include: { product: true, units: true } },
+          warranties: true,
+        },
+      });
+    });
+
+    res.status(201).json({ success: true, data: createdSale });
+  }),
+);
+
+// Invoices
+operationsRouter.get(
+  '/invoices',
+  authenticateToken,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const where =
+      req.user!.role === USER_ROLES.DEALER && req.user!.dealerId
+        ? { sale: { dealerId: req.user!.dealerId } }
+        : {};
+
+    const invoices = await prisma.invoice.findMany({
+      where,
+      orderBy: { issuedAt: 'desc' },
+      take: 50,
+      include: {
+        sale: {
+          include: {
+            customer: true,
+            dealer: { select: { id: true, name: true, code: true } },
+            soldByUser: { select: { id: true, fullName: true, role: true } },
+            items: { include: { product: { include: { company: true } }, units: true } },
+            payments: { orderBy: { paidAt: 'desc' } },
+            warranties: { include: { batteryUnit: true } },
+          },
+        },
+      },
+    });
+    res.json({ success: true, data: invoices });
+  }),
+);
+
+operationsRouter.get(
+  '/invoices/:id',
+  authenticateToken,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const key = String(req.params.id).trim();
+    const invoice = await prisma.invoice.findFirst({
+      where: { OR: [{ id: key }, { invoiceNumber: key }, { saleId: key }] },
+      include: {
+        sale: {
+          include: {
+            customer: true,
+            dealer: { select: { id: true, name: true, code: true, phone: true, address: true } },
+            soldByUser: { select: { id: true, fullName: true, role: true } },
+            items: { include: { product: { include: { company: true } }, units: true } },
+            payments: { orderBy: { paidAt: 'desc' } },
+            warranties: { include: { batteryUnit: true } },
+          },
+        },
+      },
+    });
+
+    if (!invoice) {
+      throw new HttpError(404, 'Invoice not found');
+    }
+    if (
+      req.user!.role === USER_ROLES.DEALER &&
+      req.user!.dealerId &&
+      invoice.sale.dealerId !== req.user!.dealerId
+    ) {
+      throw new HttpError(403, 'Access denied to this invoice');
+    }
+
+    res.json({ success: true, data: invoice });
+  }),
+);
+
+// Payments
+operationsRouter.get(
+  '/payments',
+  authenticateToken,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const where =
+      req.user!.role === USER_ROLES.DEALER && req.user!.dealerId
+        ? {
+            OR: [
+              { dealerId: req.user!.dealerId },
+              { sale: { dealerId: req.user!.dealerId } },
+            ],
+          }
+        : {};
+
+    const payments = await prisma.payment.findMany({
+      where,
+      orderBy: { paidAt: 'desc' },
+      take: 50,
+      include: {
+        sale: { select: { id: true, invoiceNumber: true, totalAmount: true, paidAmount: true } },
+        purchase: { select: { id: true, purchaseNumber: true, totalAmount: true } },
+        dealer: { select: { id: true, name: true, code: true } },
+        supplier: { select: { id: true, name: true, code: true } },
+        recordedBy: { select: { id: true, fullName: true } },
+      },
+    });
+    res.json({ success: true, data: payments });
+  }),
+);
+
+operationsRouter.post(
+  '/payments',
+  authenticateToken,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const direction = String(req.body?.direction ?? '') as PaymentDirection;
+    const amount = Number(req.body?.amount);
+    const rawMethod = String(req.body?.method ?? 'CASH').toUpperCase();
+    const method: PaymentMethod = ['CASH', 'UPI', 'CARD', 'BANK_TRANSFER'].includes(rawMethod)
+      ? (rawMethod as PaymentMethod)
+      : 'CASH';
+    const referenceNo = req.body?.referenceNo ? String(req.body.referenceNo).trim() : null;
+    const notes = req.body?.notes ? String(req.body.notes).trim() : null;
+    const saleId = req.body?.saleId ? String(req.body.saleId) : null;
+    const purchaseId = req.body?.purchaseId ? String(req.body.purchaseId) : null;
+    const dealerId = req.body?.dealerId ? String(req.body.dealerId) : null;
+    const supplierId = req.body?.supplierId ? String(req.body.supplierId) : null;
+    const paidAt = req.body?.paidAt ? new Date(String(req.body.paidAt)) : new Date();
+
+    if (Number.isNaN(paidAt.getTime())) {
+      throw new HttpError(400, 'Invalid payment date');
+    }
+
+    if (!['CUSTOMER_PAYMENT', 'DEALER_PAYMENT', 'SUPPLIER_PAYMENT'].includes(direction)) {
+      throw new HttpError(400, 'Invalid payment direction');
+    }
+    if (user.role === USER_ROLES.DEALER && direction !== 'CUSTOMER_PAYMENT') {
+      throw new HttpError(403, 'Dealers can only record customer bill payments for their own sales');
+    }
+    if (Number.isNaN(amount) || amount <= 0) {
+      throw new HttpError(400, 'Payment amount must be greater than zero');
+    }
+
+    const payment = await prisma.$transaction(async (tx) => {
+      if (direction === 'CUSTOMER_PAYMENT') {
+        if (!saleId) throw new HttpError(400, 'saleId is required for CUSTOMER_PAYMENT');
+        const sale = await tx.sale.findUnique({ where: { id: saleId } });
+        if (!sale) throw new HttpError(404, 'Invoice / Sale not found');
+        if (user.role === USER_ROLES.DEALER && sale.dealerId !== user.dealerId) {
+          throw new HttpError(403, 'You can only collect payments on your own dealer invoices');
+        }
+        const remaining = Math.max(0, Number(sale.totalAmount) - Number(sale.paidAmount));
+        if (remaining <= 0) {
+          throw new HttpError(400, `Invoice ${sale.invoiceNumber} is already fully paid`);
+        }
+        const applied = Math.min(remaining, amount);
+        const newPaid = Number(sale.paidAmount) + applied;
+        await tx.sale.update({
+          where: { id: saleId },
+          data: {
+            paidAmount: newPaid,
+            paymentStatus: newPaid >= Number(sale.totalAmount) ? 'PAID' : 'PARTIAL',
+            paymentMethod: method,
+            paymentReference: referenceNo ?? sale.paymentReference,
+          },
+        });
+      }
+
+      if (direction === 'DEALER_PAYMENT') {
+        if (!dealerId) throw new HttpError(400, 'dealerId is required for DEALER_PAYMENT');
+        const dealer = await tx.dealer.findUnique({ where: { id: dealerId } });
+        if (!dealer) throw new HttpError(404, 'Dealer not found');
+        const newBal = Math.max(0, Number(dealer.outstandingBalance) - amount);
+        await tx.dealer.update({
+          where: { id: dealerId },
+          data: { outstandingBalance: newBal },
+        });
+      }
+
+      if (direction === 'SUPPLIER_PAYMENT') {
+        if (!supplierId) throw new HttpError(400, 'supplierId is required for SUPPLIER_PAYMENT');
+        const supplier = await tx.supplier.findUnique({ where: { id: supplierId } });
+        if (!supplier) throw new HttpError(404, 'Supplier not found');
+        const newPayable = Math.max(0, Number(supplier.outstandingPayable) - amount);
+        await tx.supplier.update({
+          where: { id: supplierId },
+          data: { outstandingPayable: newPayable },
+        });
+        if (purchaseId) {
+          const pur = await tx.purchase.findUnique({ where: { id: purchaseId } });
+          if (pur) {
+            const newPurPaid = Math.min(Number(pur.totalAmount), Number(pur.paidAmount) + amount);
+            await tx.purchase.update({
+              where: { id: purchaseId },
+              data: { paidAmount: newPurPaid, paymentMethod: method },
+            });
+          }
+        }
+      }
+
+      return tx.payment.create({
+        data: {
+          paymentNumber: generateDocNumber('PAY'),
+          direction,
+          amount,
+          method,
+          referenceNo,
+          notes,
+          saleId,
+          purchaseId,
+          dealerId,
+          supplierId,
+          recordedById: user.userId,
+          paidAt,
+        },
+        include: {
+          dealer: { select: { id: true, name: true } },
+          supplier: { select: { id: true, name: true } },
+          sale: { select: { id: true, invoiceNumber: true, totalAmount: true, paidAmount: true } },
+          purchase: { select: { id: true, purchaseNumber: true } },
+        },
+      });
+    });
+
+    res.status(201).json({ success: true, data: payment });
+  }),
+);
+
+// Reports & Analytics
+operationsRouter.get(
+  '/reports',
+  authenticateToken,
+  requireRole(USER_ROLES.ADMIN, USER_ROLES.STAFF),
+  asyncHandler(async (_req, res) => {
+    const [
+      salesByChannel,
+      products,
+      dealers,
+      warrantyStats,
+      claimStats,
+      paymentsByDirection,
+    ] = await Promise.all([
+      prisma.sale.groupBy({
+        by: ['saleChannel'],
+        _sum: { totalAmount: true, paidAmount: true },
+        _count: true,
+      }),
+      prisma.batteryProduct.findMany({
+        include: { company: true },
+      }),
+      prisma.dealer.findMany({
+        include: { stocks: true },
+      }),
+      prisma.warranty.groupBy({
+        by: ['status'],
+        _count: true,
+      }),
+      prisma.warrantyClaim.groupBy({
+        by: ['status'],
+        _count: true,
+      }),
+      prisma.payment.groupBy({
+        by: ['direction'],
+        _sum: { amount: true },
+        _count: true,
+      }),
+    ]);
+
+    const shopValuation = products.reduce(
+      (sum, p) => sum + p.shopStockQty * Number(p.purchasePrice),
+      0,
+    );
+    const retailPotential = products.reduce(
+      (sum, p) => sum + p.shopStockQty * Number(p.retailPrice),
+      0,
+    );
+
+    res.json({
+      success: true,
+      data: {
+        salesByChannel: salesByChannel.map((row) => ({
+          channel: row.saleChannel,
+          count: row._count,
+          totalAmount: Number(row._sum.totalAmount ?? 0),
+          paidAmount: Number(row._sum.paidAmount ?? 0),
+        })),
+        stockValuation: {
+          shopCostValue: shopValuation,
+          shopRetailValue: retailPotential,
+          totalShopUnits: products.reduce((sum, p) => sum + p.shopStockQty, 0),
+        },
+        dealerSummary: dealers.map((d) => ({
+          id: d.id,
+          name: d.name,
+          code: d.code,
+          outstandingBalance: Number(d.outstandingBalance),
+          stockUnits: d.stocks.reduce((sum, s) => sum + s.quantity, 0),
+        })),
+        warrantyStats: warrantyStats.map((w) => ({ status: w.status, count: w._count })),
+        claimStats: claimStats.map((c) => ({ status: c.status, count: c._count })),
+        paymentsByDirection: paymentsByDirection.map((p) => ({
+          direction: p.direction,
+          count: p._count,
+          totalAmount: Number(p._sum.amount ?? 0),
+        })),
+      },
+    });
+  }),
+);
+
+export { operationsRouter };

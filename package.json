@@ -1,0 +1,23 @@
+{
+  "name": "batterypro-erp",
+  "version": "1.0.0",
+  "private": true,
+  "description": "BatteryPro ERP - Wholesale & Retail Battery Shop ERP Monorepo",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev:backend": "npm --workspace=@batterypro/backend run dev",
+    "dev:mobile": "npm --workspace=@batterypro/mobile run start",
+    "build:shared": "npm --workspace=@batterypro/shared run build",
+    "build:backend": "npm --workspace=@batterypro/backend run build",
+    "typecheck": "npm --workspace=@batterypro/shared run typecheck && npm --workspace=@batterypro/backend run typecheck && npm --workspace=@batterypro/mobile run typecheck",
+    "prisma:generate": "npm --workspace=@batterypro/backend run prisma:generate",
+    "prisma:migrate": "npm --workspace=@batterypro/backend run prisma:migrate"
+  },
+  "engines": {
+    "node": ">=20.0.0",
+    "npm": ">=10.0.0"
+  }
+}
