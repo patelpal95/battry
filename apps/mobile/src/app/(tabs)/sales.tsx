@@ -9,6 +9,7 @@ import { ErpCard } from '@/components/ErpCard';
 import { ErpInput } from '@/components/ErpInput';
 import { ErpScreen, KpiTile } from '@/components/ErpScreen';
 import { InvoiceModal, type InvoiceDetail } from '@/components/InvoiceModal';
+import { PurchaseOrderForm } from '@/components/PurchaseOrderForm';
 import { QrScannerModal } from '@/components/QrScannerModal';
 import { SegmentedBar, formatCurrency, formatDate } from '@/components/SegmentedBar';
 import { SerialPicker, type PickableUnit } from '@/components/SerialPicker';
@@ -64,6 +65,7 @@ interface Product {
   sku: string;
   warrantyMonths: number;
   purchasePrice: string | number;
+  shopStockQty: number;
 }
 
 interface Sale {
@@ -118,6 +120,7 @@ interface Purchase {
   paymentReference?: string | null;
   purchasedAt: string;
   supplier: { name: string };
+  items?: Array<{ quantity: number; product: { name: string } }>;
 }
 
 type PaymentMethodOption = 'CASH' | 'UPI' | 'CARD' | 'BANK_TRANSFER' | 'CREDIT';
@@ -208,17 +211,6 @@ export default function SalesAndOpsScreen() {
   const [transferDealerId, setTransferDealerId] = useState('');
   const [selectedTransferSerials, setSelectedTransferSerials] = useState<string[]>([]);
 
-  // Purchase form
-  const [purSupplierId, setPurSupplierId] = useState('');
-  const [purProductId, setPurProductId] = useState('');
-  const [purQty, setPurQty] = useState('2');
-  const [purWarrantyMonths, setPurWarrantyMonths] = useState('36');
-  const [purSerials, setPurSerials] = useState('');
-  const [purPaid, setPurPaid] = useState('0');
-  const [purMethod, setPurMethod] = useState<PaymentMethodOption>('BANK_TRANSFER');
-  const [purPaymentRef, setPurPaymentRef] = useState('');
-  const [purDate, setPurDate] = useState(todayIsoDate);
-
   // Payment form
   const [payDirection, setPayDirection] = useState<
     'CUSTOMER_PAYMENT' | 'DEALER_PAYMENT' | 'SUPPLIER_PAYMENT'
@@ -263,10 +255,6 @@ export default function SalesAndOpsScreen() {
       }
       setPayments(payList);
       setProducts(prodList);
-      if (!purProductId && prodList.length > 0) {
-        setPurProductId(prodList[0].id);
-        setPurWarrantyMonths(String(prodList[0].warrantyMonths));
-      }
       setAvailableUnits(unitList);
 
       if (!isDealer) {
@@ -275,7 +263,6 @@ export default function SalesAndOpsScreen() {
           apiRequest<Purchase[]>('/api/purchases', { token }),
         ]);
         setSuppliers(supList);
-        if (!purSupplierId && supList.length > 0) setPurSupplierId(supList[0].id);
         setPurchases(purList);
       }
     } catch (err) {
@@ -286,7 +273,7 @@ export default function SalesAndOpsScreen() {
     } finally {
       setLoading(false);
     }
-  }, [token, isDealer, saleCustomerId, transferDealerId, payTargetId, purProductId, purSupplierId]);
+  }, [token, isDealer, saleCustomerId, transferDealerId, payTargetId]);
 
   useEffect(() => {
     void loadOps();
@@ -566,15 +553,6 @@ export default function SalesAndOpsScreen() {
     setList(list.includes(serial) ? list.filter((s) => s !== serial) : [...list, serial]);
   }
 
-  function handleGenerateSerials() {
-    const product = products.find((p) => p.id === purProductId);
-    const prefix = (product?.sku || 'BPRO').replace(/[^A-Za-z0-9]/g, '').slice(0, 5).toUpperCase();
-    const count = Math.min(200, Math.max(1, Number(purQty || 1)));
-    const stamp = Math.floor(1000 + Math.random() * 8999);
-    const list = Array.from({ length: count }, (_, idx) => `${prefix}-${stamp}-${idx + 1}`);
-    setPurSerials(list.join(', '));
-  }
-
   async function handleCreateSale() {
     if (!token) return;
     if (selectedSaleSerials.length === 0) {
@@ -726,50 +704,6 @@ export default function SalesAndOpsScreen() {
     } catch (err) {
       setMsg({
         text: err instanceof Error ? err.message : 'Failed to transfer stock',
-        tone: 'error',
-      });
-    }
-  }
-
-  async function handleCreatePurchase() {
-    if (!token) return;
-    const serialNumbers = purSerials
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const qtyNum = Math.max(1, Number(purQty || 1));
-    const effectivePurPaid = purMethod === 'CREDIT' ? Number(purPaid || 0) : Number(purPaid || 0);
-    try {
-      await apiRequest('/api/purchases', {
-        method: 'POST',
-        token,
-        body: {
-          supplierId: purSupplierId,
-          paidAmount: effectivePurPaid,
-          paymentMethod: purMethod,
-          paymentReference: purPaymentRef.trim() || undefined,
-          purchasedAt: purDate.trim() ? new Date(`${purDate.trim()}T12:00:00`).toISOString() : undefined,
-          warrantyMonths: Number(purWarrantyMonths),
-          items: [
-            {
-              productId: purProductId,
-              quantity: serialNumbers.length > 0 ? serialNumbers.length : qtyNum,
-              ...(serialNumbers.length > 0 ? { serialNumbers } : {}),
-              warrantyMonths: Number(purWarrantyMonths),
-            },
-          ],
-        },
-      });
-      setPurSerials('');
-      setPurPaymentRef('');
-      setMsg({
-        text: `Purchase added +${serialNumbers.length > 0 ? serialNumbers.length : qtyNum} battery stock (${purMethod} on ${purDate}). Live stock updated!`,
-        tone: 'success',
-      });
-      await loadOps();
-    } catch (err) {
-      setMsg({
-        text: err instanceof Error ? err.message : 'Failed to record purchase',
         tone: 'error',
       });
     }
@@ -1848,79 +1782,20 @@ export default function SalesAndOpsScreen() {
         <>
           {isAdmin ? (
             <ErpCard
-              title="Record Stock Purchase"
-              subtitle="Creates unique serial units, permanent QR codes, and owner warranty limit"
+              title="Create Multi-Battery Purchase Bill"
+              subtitle="Order multiple battery models together with different quantities in one bill"
               icon="cube-outline"
             >
-              <Text style={styles.fieldGroupLbl}>Supplier</Text>
-              <SegmentedBar
-                value={purSupplierId}
-                onChange={setPurSupplierId}
-                options={suppliers.map((s) => ({ value: s.id, label: s.name }))}
-              />
-              <Text style={styles.fieldGroupLbl}>Battery Model</Text>
-              <SegmentedBar
-                value={purProductId}
-                onChange={(nextId) => {
-                  setPurProductId(nextId);
-                  const found = products.find((p) => p.id === nextId);
-                  if (found) setPurWarrantyMonths(String(found.warrantyMonths));
+              <PurchaseOrderForm
+                token={token}
+                suppliers={suppliers}
+                products={products}
+                onSuccess={async (message) => {
+                  setMsg({ text: message, tone: 'success' });
+                  await loadOps();
                 }}
-                options={products.map((p) => ({ value: p.id, label: p.name }))}
+                onError={(errMsg) => setMsg({ text: errMsg, tone: 'error' })}
               />
-              <View style={styles.twoCol}>
-                <View style={{ flex: 1 }}>
-                  <ErpInput label="Quantity" value={purQty} onChangeText={setPurQty} keyboardType="numeric" />
-                </View>
-                <View style={{ flex: 1 }}>
-                  <ErpInput
-                    label="Warranty Limit (Months)"
-                    value={purWarrantyMonths}
-                    onChangeText={setPurWarrantyMonths}
-                    keyboardType="numeric"
-                    placeholder="e.g. 36 or 48"
-                  />
-                </View>
-              </View>
-              <ErpButton
-                title="Auto-Generate Serials"
-                icon="sparkles-outline"
-                variant="secondary"
-                onPress={handleGenerateSerials}
-              />
-              <ErpInput
-                label="Unique Serial Numbers (comma separated)"
-                value={purSerials}
-                onChangeText={setPurSerials}
-                autoCapitalize="characters"
-                placeholder="EXD55-2026-010, EXD55-2026-011"
-              />
-              <Text style={styles.fieldGroupLbl}>Payment Method</Text>
-              <SegmentedBar
-                value={purMethod}
-                onChange={(nextMethod) => {
-                  setPurMethod(nextMethod);
-                  if (nextMethod === 'CREDIT') {
-                    setPurPaid('0');
-                  } else {
-                    const est =
-                      Math.max(1, Number(purQty || 1)) *
-                      Number(products.find((p) => p.id === purProductId)?.purchasePrice ?? 0);
-                    setPurPaid(String(est));
-                  }
-                }}
-                options={PAYMENT_METHOD_OPTIONS}
-              />
-              <View style={styles.twoCol}>
-                <View style={{ flex: 1 }}>
-                  <ErpInput label="Paid Amount ₹" value={purPaid} onChangeText={setPurPaid} keyboardType="numeric" />
-                </View>
-                <View style={{ flex: 1 }}>
-                  <ErpInput label="Record Date (YYYY-MM-DD)" value={purDate} onChangeText={setPurDate} />
-                </View>
-              </View>
-              <ErpInput label="Payment Reference (optional)" value={purPaymentRef} onChangeText={setPurPaymentRef} placeholder="RTGS / UTR / Invoice Ref" />
-              <ErpButton title="Record Purchase & Add Stock" icon="checkmark-outline" onPress={() => void handleCreatePurchase()} />
             </ErpCard>
           ) : null}
 
@@ -1932,6 +1807,11 @@ export default function SalesAndOpsScreen() {
                   <Text style={styles.sub}>
                     {p.supplier.name} • {formatDate(p.purchasedAt)}
                   </Text>
+                  {p.items && p.items.length > 0 ? (
+                    <Text style={styles.warrantyTag}>
+                      {p.items.map((it) => `${it.product.name} × ${it.quantity}`).join(' • ')}
+                    </Text>
+                  ) : null}
                   <Text style={styles.sub}>
                     Paid {formatCurrency(p.paidAmount)} via {p.paymentMethod ?? 'BANK_TRANSFER'}
                     {p.paymentReference ? ` • Ref: ${p.paymentReference}` : ''}

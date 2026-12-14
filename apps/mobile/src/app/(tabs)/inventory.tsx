@@ -2,12 +2,13 @@ import { Ionicons } from '@expo/vector-icons';
 import { USER_ROLES } from '@batterypro/shared';
 import { useFocusEffect } from 'expo-router';
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Image, Linking, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Image, Linking, Platform, StyleSheet, Text, View } from 'react-native';
 
 import { ErpButton } from '@/components/ErpButton';
 import { ErpCard } from '@/components/ErpCard';
 import { ErpInput } from '@/components/ErpInput';
 import { ErpScreen, KpiTile } from '@/components/ErpScreen';
+import { PurchaseOrderForm } from '@/components/PurchaseOrderForm';
 import { QrScannerModal } from '@/components/QrScannerModal';
 import { SegmentedBar, formatCurrency, formatDateTime } from '@/components/SegmentedBar';
 import { StatusPill } from '@/components/StatusPill';
@@ -109,15 +110,6 @@ interface GeneratedBarcodeSticker {
   warrantyMonths: number;
 }
 
-type PaymentMethodOption = 'CASH' | 'UPI' | 'CARD' | 'BANK_TRANSFER' | 'CREDIT';
-const PAYMENT_METHOD_OPTIONS: Array<{ value: PaymentMethodOption; label: string }> = [
-  { value: 'BANK_TRANSFER', label: 'Bank' },
-  { value: 'CASH', label: 'Cash' },
-  { value: 'UPI', label: 'UPI' },
-  { value: 'CARD', label: 'Card' },
-  { value: 'CREDIT', label: 'Credit' },
-];
-
 export default function InventoryScreen() {
   const { token, user } = useAuth();
   const isAdmin = user?.role === USER_ROLES.ADMIN;
@@ -156,18 +148,9 @@ export default function InventoryScreen() {
   const [showAddProduct, setShowAddProduct] = useState(false);
   const [showAddCompany, setShowAddCompany] = useState(false);
   const [showQuickPurchase, setShowQuickPurchase] = useState(false);
+  const [qpPreselectId, setQpPreselectId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [msg, setMsg] = useState<{ text: string; tone: 'success' | 'error' } | null>(null);
-
-  // Quick Stock Purchase form right inside Inventory
-  const [qpSupplierId, setQpSupplierId] = useState('');
-  const [qpProductId, setQpProductId] = useState('');
-  const [qpQty, setQpQty] = useState('5');
-  const [qpUnitCost, setQpUnitCost] = useState('');
-  const [qpWarrantyMonths, setQpWarrantyMonths] = useState('36');
-  const [qpBarcodes, setQpBarcodes] = useState('');
-  const [qpPaid, setQpPaid] = useState('0');
-  const [qpMethod, setQpMethod] = useState<PaymentMethodOption>('BANK_TRANSFER');
 
   // Admin catalog forms
   const [compName, setCompName] = useState('');
@@ -210,12 +193,6 @@ export default function InventoryScreen() {
       setCompanies(comps);
       setSuppliers(supList);
       if (!prodCompanyId && comps.length > 0) setProdCompanyId(comps[0].id);
-      if (!qpSupplierId && supList.length > 0) setQpSupplierId(supList[0].id);
-      if (!qpProductId && prods.length > 0) {
-        setQpProductId(prods[0].id);
-        setQpUnitCost(String(prods[0].purchasePrice));
-        setQpWarrantyMonths(String(prods[0].warrantyMonths));
-      }
       if (!genProductId && prods.length > 0) {
         setGenProductId(prods[0].id);
         setGenPrefix(
@@ -234,7 +211,7 @@ export default function InventoryScreen() {
     } finally {
       setLoading(false);
     }
-  }, [token, isAdmin, unitSearch, statusFilter, prodCompanyId, qpSupplierId, qpProductId, genProductId]);
+  }, [token, isAdmin, unitSearch, statusFilter, prodCompanyId, genProductId]);
 
   useEffect(() => {
     void loadAll();
@@ -265,69 +242,9 @@ export default function InventoryScreen() {
   }, [shopStock, stockSearch, stockFilter]);
 
   function openPurchaseForProduct(product: Product) {
-    setQpProductId(product.id);
-    setQpUnitCost(String(product.purchasePrice));
-    setQpWarrantyMonths(String(product.warrantyMonths));
+    setQpPreselectId(product.id);
     setShowQuickPurchase(true);
     setSection('stock');
-  }
-
-  async function handleQuickPurchase() {
-    if (!token) return;
-    if (!qpSupplierId || !qpProductId) {
-      setMsg({ text: 'Select Supplier and Battery Model to purchase stock.', tone: 'error' });
-      return;
-    }
-    const qty = Math.floor(Number(qpQty || 0));
-    if (qty <= 0) {
-      setMsg({ text: 'Enter a valid purchase quantity (1 or more).', tone: 'error' });
-      return;
-    }
-
-    const enteredCodes = qpBarcodes
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-
-    try {
-      const purchaseItem: Record<string, unknown> = {
-        productId: qpProductId,
-        quantity: enteredCodes.length > 0 ? enteredCodes.length : qty,
-        unitCost: qpUnitCost.trim() ? Number(qpUnitCost.trim()) : undefined,
-        warrantyMonths: qpWarrantyMonths.trim() ? Number(qpWarrantyMonths.trim()) : undefined,
-      };
-      if (enteredCodes.length > 0) {
-        purchaseItem.serialNumbers = enteredCodes;
-        purchaseItem.barcodes = enteredCodes;
-      }
-
-      const purchased = await apiRequest<{ purchaseNumber: string }>('/api/purchases', {
-        method: 'POST',
-        token,
-        body: {
-          supplierId: qpSupplierId,
-          paidAmount: qpEffectivePaid,
-          paymentMethod: qpMethod,
-          items: [purchaseItem],
-        },
-      });
-
-      const addedCount = enteredCodes.length > 0 ? enteredCodes.length : qty;
-      const modelName = products.find((p) => p.id === qpProductId)?.name ?? 'Battery';
-      setQpBarcodes('');
-      setQpPaid('0');
-      setShowQuickPurchase(false);
-      setMsg({
-        text: `Purchase ${purchased.purchaseNumber} saved! +${addedCount} ${modelName} added to Live Shop Stock.`,
-        tone: 'success',
-      });
-      await loadAll();
-    } catch (err) {
-      setMsg({
-        text: err instanceof Error ? err.message : 'Failed to purchase stock',
-        tone: 'error',
-      });
-    }
   }
 
   async function handleCreateCompany() {
@@ -456,12 +373,6 @@ export default function InventoryScreen() {
     }
   }
 
-  const qpSelectedProduct = products.find((p) => p.id === qpProductId);
-  const qpEstimatedCost =
-    Math.max(1, Number(qpQty || 1)) * Number(qpUnitCost || qpSelectedProduct?.purchasePrice || 0);
-  const qpEffectivePaid = Math.min(qpEstimatedCost, Math.max(0, Number(qpPaid || 0)));
-  const qpCreditDue = Math.max(0, Number((qpEstimatedCost - qpEffectivePaid).toFixed(2)));
-
   return (
     <ErpScreen refreshing={loading} onRefresh={() => void loadAll()}>
       <SegmentedBar
@@ -549,105 +460,19 @@ export default function InventoryScreen() {
               }
             >
               {showQuickPurchase ? (
-                <View style={styles.formWrap}>
-                  <Text style={styles.fieldLbl}>1) Select Supplier</Text>
-                  <SegmentedBar
-                    value={qpSupplierId}
-                    onChange={setQpSupplierId}
-                    options={suppliers.map((s) => ({ value: s.id, label: s.name }))}
-                  />
-
-                  <Text style={styles.fieldLbl}>2) Select Battery Model</Text>
-                  <SegmentedBar
-                    value={qpProductId}
-                    onChange={(nextId) => {
-                      setQpProductId(nextId);
-                      const found = products.find((p) => p.id === nextId);
-                      if (found) {
-                        setQpUnitCost(String(found.purchasePrice));
-                        setQpWarrantyMonths(String(found.warrantyMonths));
-                      }
-                    }}
-                    options={products.map((p) => ({
-                      value: p.id,
-                      label: `${p.name} (${p.shopStockQty})`,
-                    }))}
-                  />
-
-                  <View style={styles.twoCol}>
-                    <View style={{ flex: 1 }}>
-                      <ErpInput
-                        label="Purchase Quantity *"
-                        value={qpQty}
-                        onChangeText={(v) => setQpQty(v.replace(/[^0-9]/g, ''))}
-                        keyboardType="numeric"
-                        placeholder="e.g. 10 or 50"
-                      />
-                    </View>
-                    <View style={{ flex: 1 }}>
-                      <ErpInput
-                        label="Unit Cost ₹"
-                        value={qpUnitCost}
-                        onChangeText={setQpUnitCost}
-                        keyboardType="numeric"
-                      />
-                    </View>
-                    <View style={{ flex: 1 }}>
-                      <ErpInput
-                        label="Warranty (Months)"
-                        value={qpWarrantyMonths}
-                        onChangeText={(v) => setQpWarrantyMonths(v.replace(/[^0-9]/g, ''))}
-                        keyboardType="numeric"
-                      />
-                    </View>
-                  </View>
-
-                  <ErpInput
-                    label="Serials / Barcodes (optional — leave blank to auto-generate)"
-                    value={qpBarcodes}
-                    onChangeText={setQpBarcodes}
-                    autoCapitalize="characters"
-                    placeholder="Leave empty for auto-serials, or comma-separated barcodes"
-                  />
-
-                  <Text style={styles.fieldLbl}>Payment Method &amp; Paid Amount</Text>
-                  <SegmentedBar
-                    value={qpMethod}
-                    onChange={(nextMethod) => {
-                      setQpMethod(nextMethod);
-                      if (nextMethod === 'CREDIT') {
-                        setQpPaid('0');
-                      } else {
-                        setQpPaid(String(qpEstimatedCost));
-                      }
-                    }}
-                    options={PAYMENT_METHOD_OPTIONS}
-                  />
-                  <View style={styles.twoCol}>
-                    <View style={{ flex: 1 }}>
-                      <ErpInput
-                        label={`Paid Now ₹ (Bill: ${formatCurrency(qpEstimatedCost)})`}
-                        value={qpPaid}
-                        onChangeText={setQpPaid}
-                        keyboardType="numeric"
-                      />
-                    </View>
-                    {qpCreditDue > 0 ? (
-                      <View style={{ justifyContent: 'flex-end', paddingBottom: 4 }}>
-                        <StatusPill
-                          label={`Credit Due: ${formatCurrency(qpCreditDue)}`}
-                          tone="warning"
-                        />
-                      </View>
-                    ) : null}
-                  </View>
-
-                  <ErpButton
-                    title={`Purchase +${qpQty || 0} Units & Add to Live Stock`}
-                    icon="checkmark-circle-outline"
-                    onPress={() => void handleQuickPurchase()}
-                  />
-                </View>
+                <PurchaseOrderForm
+                  token={token}
+                  suppliers={suppliers}
+                  products={products}
+                  preselectProductId={qpPreselectId}
+                  onSuccess={async (message) => {
+                    setShowQuickPurchase(false);
+                    setQpPreselectId(null);
+                    setMsg({ text: message, tone: 'success' });
+                    await loadAll();
+                  }}
+                  onError={(errMsg) => setMsg({ text: errMsg, tone: 'error' })}
+                />
               ) : null}
             </ErpCard>
           ) : null}
