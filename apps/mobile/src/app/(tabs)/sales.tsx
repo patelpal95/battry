@@ -1,7 +1,8 @@
 import { Ionicons } from '@expo/vector-icons';
 import { USER_ROLES } from '@batterypro/shared';
+import { useFocusEffect } from 'expo-router';
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Linking, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 
 import { ErpButton } from '@/components/ErpButton';
 import { ErpCard } from '@/components/ErpCard';
@@ -18,6 +19,20 @@ import { ErpColors } from '@/theme/colors';
 
 type OpsTab = 'sales' | 'customers' | 'dealers' | 'purchases' | 'payments';
 
+interface CustomerWarrantyRecord {
+  id: string;
+  warrantyNumber: string;
+  status: string;
+  durationMonths: number;
+  product: { name: string };
+  sale?: { invoiceNumber: string; soldAt: string } | null;
+  batteryUnit: {
+    serialNumber: string;
+    barcode?: string | null;
+    barcodePhotoUrl?: string | null;
+  };
+}
+
 interface Customer {
   id: string;
   fullName: string;
@@ -25,6 +40,7 @@ interface Customer {
   address?: string | null;
   vehicleNumber?: string | null;
   _count?: { sales: number; warranties: number };
+  warranties?: CustomerWarrantyRecord[];
 }
 
 interface Dealer {
@@ -60,8 +76,24 @@ interface Sale {
   paymentMethod?: string;
   paymentReference?: string | null;
   soldAt: string;
+  invoice?: { id: string; dueDate?: string | null } | null;
   customer: { id?: string; fullName: string; phone: string };
   warranties: Array<{ warrantyNumber: string; endDate: string; durationMonths?: number }>;
+}
+
+interface CreditReminderRow {
+  invoiceId: string;
+  invoiceNumber: string;
+  saleId: string;
+  soldAt: string;
+  dueDate: string | null;
+  totalAmount: number;
+  paidAmount: number;
+  balanceDue: number;
+  paymentStatus: string;
+  reminderStatus: 'OVERDUE' | 'DUE_SOON' | 'OPEN';
+  daysLeft: number;
+  customer: { id: string; fullName: string; phone: string };
 }
 
 interface Payment {
@@ -88,16 +120,23 @@ interface Purchase {
   supplier: { name: string };
 }
 
-type PaymentMethodOption = 'CASH' | 'UPI' | 'CARD' | 'BANK_TRANSFER';
+type PaymentMethodOption = 'CASH' | 'UPI' | 'CARD' | 'BANK_TRANSFER' | 'CREDIT';
 const PAYMENT_METHOD_OPTIONS: Array<{ value: PaymentMethodOption; label: string }> = [
   { value: 'CASH', label: 'Cash' },
   { value: 'UPI', label: 'UPI' },
   { value: 'CARD', label: 'Card' },
   { value: 'BANK_TRANSFER', label: 'Bank Transfer' },
+  { value: 'CREDIT', label: 'Credit' },
 ];
 
 function todayIsoDate(): string {
   return new Date().toISOString().slice(0, 10);
+}
+
+function addDaysIsoDate(days: number): string {
+  const d = new Date();
+  d.setDate(d.getDate() + days);
+  return d.toISOString().slice(0, 10);
 }
 
 function getInitials(name: string): string {
@@ -121,10 +160,13 @@ export default function SalesAndOpsScreen() {
   const [products, setProducts] = useState<Product[]>([]);
   const [availableUnits, setAvailableUnits] = useState<PickableUnit[]>([]);
   const [sales, setSales] = useState<Sale[]>([]);
+  const [creditReminders, setCreditReminders] = useState<CreditReminderRow[]>([]);
+  const [billSearch, setBillSearch] = useState('');
+  const [billFilter, setBillFilter] = useState<'ALL' | 'CREDIT'>('ALL');
   const [purchases, setPurchases] = useState<Purchase[]>([]);
   const [payments, setPayments] = useState<Payment[]>([]);
   const [loading, setLoading] = useState(false);
-  const [scannerFor, setScannerFor] = useState<'sale' | 'transfer' | null>(null);
+  const [scannerFor, setScannerFor] = useState<string | null>(null);
   const [msg, setMsg] = useState<{ text: string; tone: 'success' | 'error' } | null>(null);
 
   // Sale form (Step 1 Customer -> Step 2 Batteries -> Step 3 Discount/Tax%/Payment)
@@ -133,12 +175,17 @@ export default function SalesAndOpsScreen() {
   const [saleCustomerId, setSaleCustomerId] = useState('');
   const [inlineCustName, setInlineCustName] = useState('');
   const [inlineCustPhone, setInlineCustPhone] = useState('');
-  const [inlineCustVehicle, setInlineCustVehicle] = useState('');
   const [inlineCustAddress, setInlineCustAddress] = useState('');
   const [selectedSaleSerials, setSelectedSaleSerials] = useState<string[]>([]);
+  const [unitBarcodes, setUnitBarcodes] = useState<Record<string, string>>({});
+  const [productSearch, setProductSearch] = useState('');
+  const [showManualSerialGrid, setShowManualSerialGrid] = useState(false);
+  const [barcodeInput, setBarcodeInput] = useState('');
+  const [pendingBarcode, setPendingBarcode] = useState<string | null>(null);
   const [saleDiscount, setSaleDiscount] = useState('0');
   const [saleTaxPercent, setSaleTaxPercent] = useState('0');
   const [salePaidAmount, setSalePaidAmount] = useState('');
+  const [saleDueDate, setSaleDueDate] = useState(() => addDaysIsoDate(15));
   const [paidManuallyEdited, setPaidManuallyEdited] = useState(false);
   const [saleMethod, setSaleMethod] = useState<PaymentMethodOption>('CASH');
   const [salePaymentRef, setSalePaymentRef] = useState('');
@@ -149,9 +196,9 @@ export default function SalesAndOpsScreen() {
 
   // Customer Directory form
   const [custDirSearch, setCustDirSearch] = useState('');
+  const [expandedCustomerIds, setExpandedCustomerIds] = useState<string[]>([]);
   const [custName, setCustName] = useState('');
   const [custPhone, setCustPhone] = useState('');
-  const [custVehicle, setCustVehicle] = useState('');
   const [custAddress, setCustAddress] = useState('');
 
   // Dealer & Transfer form
@@ -188,17 +235,19 @@ export default function SalesAndOpsScreen() {
     setLoading(true);
     try {
       const unitStatus = isDealer ? 'WITH_DEALER' : 'IN_SHOP_STOCK';
-      const [custList, salesList, dealerList, payList, prodList, unitList] = await Promise.all([
+      const [custList, salesList, dealerList, payList, prodList, unitList, remList] = await Promise.all([
         apiRequest<Customer[]>('/api/customers', { token }),
         apiRequest<Sale[]>('/api/sales', { token }),
         apiRequest<Dealer[]>('/api/dealers', { token }),
         apiRequest<Payment[]>('/api/payments', { token }),
         apiRequest<Product[]>('/api/products', { token }),
         apiRequest<PickableUnit[]>(`/api/units?status=${unitStatus}`, { token }),
+        apiRequest<CreditReminderRow[]>('/api/credit-reminders', { token }),
       ]);
       setCustomers(custList);
       if (!saleCustomerId && custList.length > 0) setSaleCustomerId(custList[0].id);
       setSales(salesList);
+      setCreditReminders(remList);
       setDealers(dealerList);
       if (!transferDealerId && dealerList.length > 0) setTransferDealerId(dealerList[0].id);
       if (!payTargetId) {
@@ -243,6 +292,12 @@ export default function SalesAndOpsScreen() {
     void loadOps();
   }, [loadOps]);
 
+  useFocusEffect(
+    useCallback(() => {
+      void loadOps();
+    }, [loadOps]),
+  );
+
   const saleSubtotal = useMemo(() => {
     return selectedSaleSerials.reduce((sum, serial) => {
       const unit = availableUnits.find((u) => u.serialNumber === serial);
@@ -255,12 +310,21 @@ export default function SalesAndOpsScreen() {
   const saleTaxPercentVal = Math.min(100, Math.max(0, Number(saleTaxPercent || 0)));
   const saleTaxAmount = Number(((saleTaxable * saleTaxPercentVal) / 100).toFixed(2));
   const saleNetTotal = Number((saleTaxable + saleTaxAmount).toFixed(2));
+  const saleEffectivePaid = Math.min(
+    saleNetTotal,
+    Math.max(0, Number(salePaidAmount || (saleMethod === 'CREDIT' ? 0 : saleNetTotal))),
+  );
+  const saleCreditDue = Math.max(0, Number((saleNetTotal - saleEffectivePaid).toFixed(2)));
 
   useEffect(() => {
     if (!paidManuallyEdited) {
-      setSalePaidAmount(saleNetTotal > 0 ? String(saleNetTotal) : '');
+      if (saleMethod === 'CREDIT') {
+        setSalePaidAmount('0');
+      } else {
+        setSalePaidAmount(saleNetTotal > 0 ? String(saleNetTotal) : '');
+      }
     }
-  }, [saleNetTotal, paidManuallyEdited]);
+  }, [saleNetTotal, saleMethod, paidManuallyEdited]);
 
   const defaultSelectedWarrantyMonths = useMemo(() => {
     if (selectedSaleSerials.length === 0) return '';
@@ -280,16 +344,79 @@ export default function SalesAndOpsScreen() {
     [sales],
   );
 
+  const filteredSavedBills = useMemo(() => {
+    const q = billSearch.trim().toLowerCase();
+    return sales.filter((s) => {
+      const due = Math.max(0, Number(s.totalAmount) - Number(s.paidAmount));
+      if (billFilter === 'CREDIT' && due <= 0.01) return false;
+      if (!q) return true;
+      return (
+        s.invoiceNumber.toLowerCase().includes(q) ||
+        s.customer.fullName.toLowerCase().includes(q) ||
+        s.customer.phone.toLowerCase().includes(q)
+      );
+    });
+  }, [sales, billSearch, billFilter]);
+
   const filteredSaleCustomers = useMemo(() => {
     const q = saleCustomerSearch.trim().toLowerCase();
-    if (!q) return customers.slice(0, 8);
+    if (!q) return customers.slice(0, 12);
     return customers.filter(
       (c) =>
         c.fullName.toLowerCase().includes(q) ||
         c.phone.toLowerCase().includes(q) ||
-        (c.vehicleNumber ?? '').toLowerCase().includes(q),
+        (c.warranties ?? []).some(
+          (w) =>
+            (w.batteryUnit.barcode ?? '').toLowerCase().includes(q) ||
+            w.batteryUnit.serialNumber.toLowerCase().includes(q),
+        ),
     );
   }, [customers, saleCustomerSearch]);
+
+  const availableByProduct = useMemo(() => {
+    const map = new Map<string, { product: PickableUnit['product']; units: PickableUnit[] }>();
+    for (const u of availableUnits) {
+      const existing = map.get(u.product.id) ?? { product: u.product, units: [] };
+      existing.units.push(u);
+      map.set(u.product.id, existing);
+    }
+    return Array.from(map.values());
+  }, [availableUnits]);
+
+  const filteredProductOptions = useMemo(() => {
+    const q = productSearch.trim().toLowerCase();
+    if (!q) return availableByProduct;
+    return availableByProduct.filter(
+      ({ product, units }) =>
+        product.name.toLowerCase().includes(q) ||
+        units.some(
+          (u) =>
+            u.serialNumber.toLowerCase().includes(q) ||
+            (u.barcode ?? '').toLowerCase().includes(q),
+        ),
+    );
+  }, [availableByProduct, productSearch]);
+
+  const selectedCartGroups = useMemo(() => {
+    const map = new Map<string, { product: PickableUnit['product']; units: PickableUnit[] }>();
+    for (const serial of selectedSaleSerials) {
+      const unit = availableUnits.find((u) => u.serialNumber === serial);
+      if (!unit) continue;
+      const existing = map.get(unit.product.id) ?? { product: unit.product, units: [] };
+      existing.units.push(unit);
+      map.set(unit.product.id, existing);
+    }
+    return Array.from(map.values());
+  }, [selectedSaleSerials, availableUnits]);
+
+  const scannedBarcodeCount = useMemo(
+    () =>
+      selectedSaleSerials.filter((sn) => {
+        const unit = availableUnits.find((u) => u.serialNumber === sn);
+        return Boolean(unitBarcodes[sn]?.trim() || unit?.barcode);
+      }).length,
+    [selectedSaleSerials, unitBarcodes, availableUnits],
+  );
 
   const filteredDirectoryCustomers = useMemo(() => {
     const q = custDirSearch.trim().toLowerCase();
@@ -298,11 +425,142 @@ export default function SalesAndOpsScreen() {
       (c) =>
         c.fullName.toLowerCase().includes(q) ||
         c.phone.toLowerCase().includes(q) ||
-        (c.vehicleNumber ?? '').toLowerCase().includes(q),
+        (c.warranties ?? []).some(
+          (w) =>
+            (w.batteryUnit.barcode ?? '').toLowerCase().includes(q) ||
+            w.batteryUnit.serialNumber.toLowerCase().includes(q),
+        ),
     );
   }, [customers, custDirSearch]);
 
   const selectedCustomerObj = customers.find((c) => c.id === saleCustomerId);
+
+  function clearUnitMeta(serialsToRemove: string[]) {
+    if (serialsToRemove.length === 0) return;
+    setUnitBarcodes((prev) => {
+      const next = { ...prev };
+      for (const s of serialsToRemove) delete next[s];
+      return next;
+    });
+  }
+
+  function setProductQuantity(productId: string, desiredQty: number) {
+    const productUnits = availableUnits.filter((u) => u.product.id === productId);
+    const clampedQty = Math.max(0, Math.min(productUnits.length, Math.floor(desiredQty || 0)));
+    const currentForProduct = selectedSaleSerials.filter((sn) =>
+      productUnits.some((u) => u.serialNumber === sn),
+    );
+    const otherSerials = selectedSaleSerials.filter(
+      (sn) => !productUnits.some((u) => u.serialNumber === sn),
+    );
+
+    if (clampedQty <= currentForProduct.length) {
+      const kept = currentForProduct.slice(0, clampedQty);
+      const removed = currentForProduct.slice(clampedQty);
+      clearUnitMeta(removed);
+      setSelectedSaleSerials([...otherSerials, ...kept]);
+      return;
+    }
+
+    const needed = clampedQty - currentForProduct.length;
+    const additions = productUnits
+      .filter((u) => !currentForProduct.includes(u.serialNumber))
+      .slice(0, needed)
+      .map((u) => u.serialNumber);
+
+    setSelectedSaleSerials([...otherSerials, ...currentForProduct, ...additions]);
+    if (pendingBarcode && additions.length > 0) {
+      const targetSerial = additions[0];
+      setUnitBarcodes((prev) => ({ ...prev, [targetSerial]: pendingBarcode }));
+      setMsg({
+        text: `Physical barcode "${pendingBarcode}" linked to battery ${targetSerial}.`,
+        tone: 'success',
+      });
+      setPendingBarcode(null);
+    }
+  }
+
+  function toggleSaleSerial(serial: string) {
+    if (selectedSaleSerials.includes(serial)) {
+      setSelectedSaleSerials((prev) => prev.filter((s) => s !== serial));
+      clearUnitMeta([serial]);
+      return;
+    }
+
+    setSelectedSaleSerials((prev) => [...prev, serial]);
+    if (pendingBarcode) {
+      setUnitBarcodes((prev) => ({ ...prev, [serial]: pendingBarcode }));
+      setMsg({
+        text: `Physical barcode "${pendingBarcode}" linked to battery ${serial} for this bill.`,
+        tone: 'success',
+      });
+      setPendingBarcode(null);
+    }
+  }
+
+  function handleSaleBarcodeScannedOrEntered(rawCode: string) {
+    const code = rawCode.trim();
+    if (!code) return;
+
+    const match = availableUnits.find(
+      (u) =>
+        (u.barcode && u.barcode.toUpperCase() === code.toUpperCase()) ||
+        u.serialNumber.toUpperCase() === code.toUpperCase() ||
+        u.qrCodeId.toUpperCase() === code.toUpperCase(),
+    );
+
+    if (match) {
+      if (!selectedSaleSerials.includes(match.serialNumber)) {
+        setSelectedSaleSerials((prev) => [...prev, match.serialNumber]);
+      }
+      setUnitBarcodes((prev) => ({
+        ...prev,
+        [match.serialNumber]: match.barcode || code,
+      }));
+      setBarcodeInput('');
+      setPendingBarcode(null);
+      setMsg({
+        text: `Battery ${match.serialNumber} added via barcode "${code}".`,
+        tone: 'success',
+      });
+      return;
+    }
+
+    // Assign scanned barcode to next un-scanned unit slot in customer's bill cart
+    const unlinkedSelected = selectedSaleSerials.find((sn) => !unitBarcodes[sn]?.trim());
+    if (unlinkedSelected) {
+      setUnitBarcodes((prev) => ({ ...prev, [unlinkedSelected]: code }));
+      setBarcodeInput('');
+      setPendingBarcode(null);
+      setMsg({
+        text: `Barcode "${code}" saved onto battery ${unlinkedSelected} in this bill.`,
+        tone: 'success',
+      });
+      return;
+    }
+
+    if (availableUnits.length === 1) {
+      const onlyUnit = availableUnits[0];
+      if (!selectedSaleSerials.includes(onlyUnit.serialNumber)) {
+        setSelectedSaleSerials((prev) => [...prev, onlyUnit.serialNumber]);
+      }
+      setUnitBarcodes((prev) => ({ ...prev, [onlyUnit.serialNumber]: code }));
+      setBarcodeInput('');
+      setPendingBarcode(null);
+      setMsg({
+        text: `Barcode "${code}" saved onto ${onlyUnit.serialNumber} in this bill.`,
+        tone: 'success',
+      });
+      return;
+    }
+
+    setPendingBarcode(code);
+    setBarcodeInput('');
+    setMsg({
+      text: `Scanned barcode "${code}" — select a battery model & quantity below to attach it.`,
+      tone: 'success',
+    });
+  }
 
   function toggleSerial(list: string[], setList: (next: string[]) => void, serial: string) {
     setList(list.includes(serial) ? list.filter((s) => s !== serial) : [...list, serial]);
@@ -311,7 +569,7 @@ export default function SalesAndOpsScreen() {
   function handleGenerateSerials() {
     const product = products.find((p) => p.id === purProductId);
     const prefix = (product?.sku || 'BPRO').replace(/[^A-Za-z0-9]/g, '').slice(0, 5).toUpperCase();
-    const count = Math.min(20, Math.max(1, Number(purQty || 1)));
+    const count = Math.min(200, Math.max(1, Number(purQty || 1)));
     const stamp = Math.floor(1000 + Math.random() * 8999);
     const list = Array.from({ length: count }, (_, idx) => `${prefix}-${stamp}-${idx + 1}`);
     setPurSerials(list.join(', '));
@@ -344,42 +602,51 @@ export default function SalesAndOpsScreen() {
               ? {
                   fullName: inlineCustName.trim(),
                   phone: inlineCustPhone.trim(),
-                  vehicleNumber: inlineCustVehicle.trim() || undefined,
                   address: inlineCustAddress.trim() || undefined,
                 }
               : undefined,
           serialNumbers: selectedSaleSerials,
+          unitBarcodes,
           discount: saleDiscountVal,
           taxPercent: saleTaxPercentVal,
-          paidAmount: salePaidAmount.trim() ? Number(salePaidAmount.trim()) : undefined,
+          paidAmount: saleEffectivePaid,
           paymentMethod: saleMethod,
           paymentReference: salePaymentRef.trim() || undefined,
           soldAt: saleDate.trim() ? new Date(`${saleDate.trim()}T12:00:00`).toISOString() : undefined,
+          dueDate:
+            saleCreditDue > 0 && saleDueDate.trim()
+              ? new Date(`${saleDueDate.trim()}T12:00:00`).toISOString()
+              : undefined,
           warrantyMonths:
             isAdmin && saleWarrantyMonths.trim() ? Number(saleWarrantyMonths.trim()) : undefined,
         },
       });
       setSelectedSaleSerials([]);
+      setUnitBarcodes({});
+      setProductSearch('');
+      setBarcodeInput('');
+      setPendingBarcode(null);
       setSaleDiscount('0');
       setSaleTaxPercent('0');
       setSalePaidAmount('');
+      setSaleMethod('CASH');
+      setSaleDueDate(addDaysIsoDate(15));
       setPaidManuallyEdited(false);
       setSalePaymentRef('');
       setSaleWarrantyMonths('');
       setWarrantyManuallyEdited(false);
       setInlineCustName('');
       setInlineCustPhone('');
-      setInlineCustVehicle('');
       setInlineCustAddress('');
       setCustomerMode('existing');
       if (created.customer?.id) {
         setSaleCustomerId(created.customer.id);
       }
       setMsg({
-        text: `Bill ${created.invoiceNumber} saved for ${created.customer.fullName} (${created.paymentMethod ?? saleMethod} • ${formatDate(created.soldAt)}) & warranty activated!`,
+        text: `Bill ${created.invoiceNumber} saved for ${created.customer.fullName} — battery barcode(s) saved & activated!`,
         tone: 'success',
       });
-      await loadOps();
+      await Promise.all([loadOps(), handleOpenInvoice(created.id)]);
     } catch (err) {
       setMsg({
         text: err instanceof Error ? err.message : 'Failed to record sale',
@@ -397,13 +664,11 @@ export default function SalesAndOpsScreen() {
         body: {
           fullName: custName,
           phone: custPhone,
-          vehicleNumber: custVehicle,
           address: custAddress,
         },
       });
       setCustName('');
       setCustPhone('');
-      setCustVehicle('');
       setCustAddress('');
       setSaleCustomerId(created.id);
       setMsg({
@@ -472,13 +737,15 @@ export default function SalesAndOpsScreen() {
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
+    const qtyNum = Math.max(1, Number(purQty || 1));
+    const effectivePurPaid = purMethod === 'CREDIT' ? Number(purPaid || 0) : Number(purPaid || 0);
     try {
       await apiRequest('/api/purchases', {
         method: 'POST',
         token,
         body: {
           supplierId: purSupplierId,
-          paidAmount: Number(purPaid || 0),
+          paidAmount: effectivePurPaid,
           paymentMethod: purMethod,
           paymentReference: purPaymentRef.trim() || undefined,
           purchasedAt: purDate.trim() ? new Date(`${purDate.trim()}T12:00:00`).toISOString() : undefined,
@@ -486,7 +753,8 @@ export default function SalesAndOpsScreen() {
           items: [
             {
               productId: purProductId,
-              serialNumbers,
+              quantity: serialNumbers.length > 0 ? serialNumbers.length : qtyNum,
+              ...(serialNumbers.length > 0 ? { serialNumbers } : {}),
               warrantyMonths: Number(purWarrantyMonths),
             },
           ],
@@ -495,7 +763,7 @@ export default function SalesAndOpsScreen() {
       setPurSerials('');
       setPurPaymentRef('');
       setMsg({
-        text: `Purchase recorded (${purMethod} on ${purDate}) with ${purWarrantyMonths}-month warranty limit & permanent QR units.`,
+        text: `Purchase added +${serialNumbers.length > 0 ? serialNumbers.length : qtyNum} battery stock (${purMethod} on ${purDate}). Live stock updated!`,
         tone: 'success',
       });
       await loadOps();
@@ -518,6 +786,43 @@ export default function SalesAndOpsScreen() {
         tone: 'error',
       });
     }
+  }
+
+  async function handleSnoozeDueDate(invoiceId: string) {
+    if (!token) return;
+    try {
+      await apiRequest(`/api/invoices/${encodeURIComponent(invoiceId)}/due-date`, {
+        method: 'PATCH',
+        token,
+        body: { snoozeDays: 7 },
+      });
+      setMsg({ text: 'Credit reminder snoozed by +7 days.', tone: 'success' });
+      await loadOps();
+      if (activeInvoice && activeInvoice.id === invoiceId) {
+        await handleOpenInvoice(invoiceId);
+      }
+    } catch (err) {
+      setMsg({
+        text: err instanceof Error ? err.message : 'Failed to update credit reminder',
+        tone: 'error',
+      });
+    }
+  }
+
+  function handleSendCreditWhatsapp(
+    customerName: string,
+    phone: string,
+    invoiceNumber: string,
+    totalAmount: number,
+    paidAmount: number,
+    balanceDue: number,
+    dueDate?: string | null,
+  ) {
+    const digits = phone.replace(/[^0-9]/g, '');
+    const waPhone = digits.length === 10 ? `91${digits}` : digits;
+    const dueText = dueDate ? ` (Due Date: ${formatDate(dueDate)})` : '';
+    const msgText = `Hello ${customerName}, reminder from BatteryPro ERP for Bill ${invoiceNumber}. Total: ₹${totalAmount.toFixed(2)}, Paid: ₹${paidAmount.toFixed(2)}, Credit Balance Due: ₹${balanceDue.toFixed(2)}${dueText}.`;
+    void Linking.openURL(`https://wa.me/${waPhone}?text=${encodeURIComponent(msgText)}`);
   }
 
   async function handleRecordPayment() {
@@ -625,38 +930,42 @@ export default function SalesAndOpsScreen() {
               {customerMode === 'existing' ? (
                 <View style={{ gap: 8 }}>
                   <ErpInput
-                    label="Quick Search Customer"
+                    label="Find Old Customer (Search by Name, Phone, or Battery Barcode)"
                     value={saleCustomerSearch}
                     onChangeText={setSaleCustomerSearch}
-                    placeholder="Type name, phone, or vehicle no..."
+                    placeholder="Type customer name, mobile number, or barcode..."
                   />
-                  <View style={styles.customerChipGrid}>
-                    {filteredSaleCustomers.map((c) => {
-                      const active = c.id === saleCustomerId;
-                      return (
-                        <Pressable
-                          key={c.id}
-                          onPress={() => setSaleCustomerId(c.id)}
-                          style={[styles.customerChip, active && styles.customerChipActive]}
-                        >
-                          <Text style={[styles.chipName, active && styles.textWhite]} numberOfLines={1}>
-                            {c.fullName}
-                          </Text>
-                          <Text style={[styles.chipSub, active && styles.textIce]} numberOfLines={1}>
-                            {c.phone}
-                          </Text>
-                        </Pressable>
-                      );
-                    })}
-                  </View>
+                  {filteredSaleCustomers.length === 0 ? (
+                    <Text style={styles.sub}>
+                      No matching old customer found. Switch to &quot;+ New Customer Entry&quot; above.
+                    </Text>
+                  ) : (
+                    <View style={styles.customerChipGrid}>
+                      {filteredSaleCustomers.map((c) => {
+                        const active = c.id === saleCustomerId;
+                        return (
+                          <Pressable
+                            key={c.id}
+                            onPress={() => setSaleCustomerId(c.id)}
+                            style={[styles.customerChip, active && styles.customerChipActive]}
+                          >
+                            <Text style={[styles.chipName, active && styles.textWhite]} numberOfLines={1}>
+                              {c.fullName}
+                            </Text>
+                            <Text style={[styles.chipSub, active && styles.textIce]} numberOfLines={1}>
+                              {c.phone}
+                              {c._count ? ` • ${c._count.sales} bills` : ''}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  )}
                   {selectedCustomerObj ? (
                     <View style={styles.selectedPill}>
                       <Ionicons name="person" size={14} color={ErpColors.primaryDark} />
                       <Text style={styles.selectedText}>
                         Billing to: {selectedCustomerObj.fullName} ({selectedCustomerObj.phone})
-                        {selectedCustomerObj.vehicleNumber
-                          ? ` • ${selectedCustomerObj.vehicleNumber}`
-                          : ''}
                       </Text>
                     </View>
                   ) : null}
@@ -681,24 +990,12 @@ export default function SalesAndOpsScreen() {
                       />
                     </View>
                   </View>
-                  <View style={styles.twoCol}>
-                    <View style={{ flex: 1, minWidth: 160 }}>
-                      <ErpInput
-                        label="Vehicle Number"
-                        value={inlineCustVehicle}
-                        onChangeText={setInlineCustVehicle}
-                        placeholder="MH-12-AB-1234"
-                      />
-                    </View>
-                    <View style={{ flex: 1, minWidth: 160 }}>
-                      <ErpInput
-                        label="Address (optional)"
-                        value={inlineCustAddress}
-                        onChangeText={setInlineCustAddress}
-                        placeholder="City / Street"
-                      />
-                    </View>
-                  </View>
+                  <ErpInput
+                    label="Address (optional)"
+                    value={inlineCustAddress}
+                    onChangeText={setInlineCustAddress}
+                    placeholder="City / Street"
+                  />
                   <Text style={styles.hintNote}>
                     New customer is automatically stored in Customer Directory when bill is saved.
                   </Text>
@@ -706,26 +1003,265 @@ export default function SalesAndOpsScreen() {
               )}
             </View>
 
-            {/* STEP 2: SELECT BATTERIES */}
+            {/* STEP 2: SUGGEST BATTERY -> CHOOSE QUANTITY -> SCAN & SAVE BARCODES */}
             <View style={styles.stepBox}>
               <View style={styles.stepHeader}>
                 <View style={styles.stepBadge}>
                   <Text style={styles.stepBadgeText}>2</Text>
                 </View>
-                <Text style={styles.stepTitle}>Select Batteries (Auto Calculates Price)</Text>
+                <Text style={styles.stepTitle}>
+                  Choose Battery Model, Quantity &amp; Scan Barcodes
+                </Text>
               </View>
-              <SerialPicker
-                units={availableUnits}
-                selectedSerials={selectedSaleSerials}
-                onToggleSerial={(sn) => toggleSerial(selectedSaleSerials, setSelectedSaleSerials, sn)}
-                onScanPress={() => setScannerFor('sale')}
-                priceMode="retail"
-                emptyMessage={
-                  isDealer
-                    ? 'No units available in your dealer stock.'
-                    : 'No units currently in shop stock.'
-                }
-              />
+
+              {/* 2A & 2B: Search / Suggest Battery Models -> Set Quantity */}
+              <View style={{ gap: 8 }}>
+                <ErpInput
+                  label="1) Search & Suggest Battery Model"
+                  value={productSearch}
+                  onChangeText={setProductSearch}
+                  placeholder="Type battery name (e.g. Exide, Amaron, 55Ah)..."
+                />
+                {filteredProductOptions.length === 0 ? (
+                  <Text style={styles.sub}>
+                    {isDealer
+                      ? 'No batteries currently in your dealer stock.'
+                      : 'No batteries currently in shop stock.'}
+                  </Text>
+                ) : (
+                  <View style={styles.productQtyList}>
+                    {filteredProductOptions.map(({ product, units }) => {
+                      const selectedCount = selectedSaleSerials.filter((sn) =>
+                        units.some((u) => u.serialNumber === sn),
+                      ).length;
+                      return (
+                        <View
+                          key={product.id}
+                          style={[
+                            styles.productQtyCard,
+                            selectedCount > 0 && styles.productQtyCardActive,
+                          ]}
+                        >
+                          <Pressable
+                            style={{ flex: 1, gap: 2 }}
+                            onPress={() => {
+                              if (selectedCount === 0) {
+                                setProductQuantity(product.id, 1);
+                              }
+                            }}
+                          >
+                            <Text style={styles.rowTitle}>{product.name}</Text>
+                            <Text style={styles.sub}>
+                              {formatCurrency(product.retailPrice)} / battery • In Stock: {units.length} •{' '}
+                              {product.warrantyMonths}m
+                            </Text>
+                          </Pressable>
+                          <View style={styles.qtyControl}>
+                            {selectedCount === 0 ? (
+                              <ErpButton
+                                title="Select"
+                                icon="add-circle-outline"
+                                variant="secondary"
+                                style={styles.miniBtn}
+                                onPress={() => setProductQuantity(product.id, 1)}
+                              />
+                            ) : (
+                              <>
+                                <Pressable
+                                  onPress={() => setProductQuantity(product.id, selectedCount - 1)}
+                                  style={styles.qtyBtn}
+                                >
+                                  <Ionicons name="remove" size={16} color={ErpColors.primaryDark} />
+                                </Pressable>
+                                <TextInput
+                                  style={styles.qtyInput}
+                                  keyboardType="numeric"
+                                  value={String(selectedCount)}
+                                  onChangeText={(txt) => {
+                                    const cleaned = txt.replace(/[^0-9]/g, '');
+                                    setProductQuantity(product.id, cleaned ? Number(cleaned) : 0);
+                                  }}
+                                />
+                                <Pressable
+                                  onPress={() => setProductQuantity(product.id, selectedCount + 1)}
+                                  style={[
+                                    styles.qtyBtn,
+                                    selectedCount >= units.length && styles.qtyBtnDisabled,
+                                  ]}
+                                >
+                                  <Ionicons
+                                    name="add"
+                                    size={16}
+                                    color={
+                                      selectedCount >= units.length
+                                        ? ErpColors.textMuted
+                                        : ErpColors.primaryDark
+                                    }
+                                  />
+                                </Pressable>
+                              </>
+                            )}
+                          </View>
+                        </View>
+                      );
+                    })}
+                  </View>
+                )}
+              </View>
+
+              {/* 2C: Scan & Save All Barcodes for Selected Batteries (No Photos) */}
+              {selectedCartGroups.length > 0 ? (
+                <View style={styles.cartContainer}>
+                  <View style={styles.billRow}>
+                    <View>
+                      <Text style={styles.fieldGroupLbl}>
+                        2) Selected Bill Cart ({selectedCartGroups.length} Model(s) •{' '}
+                        {selectedSaleSerials.length} Batteries)
+                      </Text>
+                      <Text style={styles.sub}>
+                        Barcodes Saved: {scannedBarcodeCount} / {selectedSaleSerials.length}
+                      </Text>
+                    </View>
+                    <Text style={styles.amount}>{formatCurrency(saleSubtotal)}</Text>
+                  </View>
+
+                  <View style={styles.twoCol}>
+                    <View style={{ flex: 1, minWidth: 200 }}>
+                      <ErpInput
+                        label="Scan Battery Barcode (USB Gun or Type & Enter)"
+                        value={barcodeInput}
+                        onChangeText={setBarcodeInput}
+                        placeholder="Scan next battery barcode..."
+                        autoCapitalize="characters"
+                        onSubmitEditing={() => handleSaleBarcodeScannedOrEntered(barcodeInput)}
+                      />
+                    </View>
+                    <View style={{ justifyContent: 'flex-end', flexDirection: 'row', gap: 8 }}>
+                      <ErpButton
+                        title="Add"
+                        icon="checkmark-outline"
+                        variant="secondary"
+                        style={styles.miniBtn}
+                        onPress={() => handleSaleBarcodeScannedOrEntered(barcodeInput)}
+                      />
+                      <ErpButton
+                        title="Multi-Scan Camera"
+                        icon="barcode-outline"
+                        style={styles.miniBtn}
+                        onPress={() => setScannerFor('sale')}
+                      />
+                    </View>
+                  </View>
+
+                  {selectedCartGroups.map(({ product, units }) => (
+                    <View key={product.id} style={styles.cartGroupCard}>
+                      <View style={styles.billRow}>
+                        <View style={{ flex: 1 }}>
+                          <Text style={styles.rowTitle}>
+                            {product.name} × {units.length}
+                          </Text>
+                          <Text style={styles.sub}>
+                            {formatCurrency(product.retailPrice)} each ={' '}
+                            {formatCurrency(Number(product.retailPrice) * units.length)}
+                          </Text>
+                        </View>
+                      </View>
+
+                      {units.map((u, idx) => {
+                        const savedBarcode = unitBarcodes[u.serialNumber] ?? u.barcode ?? '';
+                        return (
+                          <View key={u.id} style={styles.unitSlotRow}>
+                            <View style={styles.unitSlotHeader}>
+                              <Text style={styles.unitSlotTitle}>
+                                #{idx + 1} Serial: {u.serialNumber}
+                              </Text>
+                              <ErpButton
+                                title="Scan"
+                                icon="barcode-outline"
+                                variant="secondary"
+                                style={styles.slotBtn}
+                                onPress={() => setScannerFor(`unit-scan:${u.serialNumber}`)}
+                              />
+                            </View>
+                            <TextInput
+                              style={styles.slotBarcodeInput}
+                              value={savedBarcode}
+                              onChangeText={(val) =>
+                                setUnitBarcodes((prev) => ({ ...prev, [u.serialNumber]: val }))
+                              }
+                              placeholder={`Scan or type barcode for ${u.serialNumber}...`}
+                              placeholderTextColor={ErpColors.textMuted}
+                              autoCapitalize="characters"
+                            />
+                          </View>
+                        );
+                      })}
+                    </View>
+                  ))}
+                </View>
+              ) : (
+                <View style={styles.twoCol}>
+                  <View style={{ flex: 1, minWidth: 200 }}>
+                    <ErpInput
+                      label="Or Scan Barcode Directly"
+                      value={barcodeInput}
+                      onChangeText={setBarcodeInput}
+                      placeholder="Scan battery barcode..."
+                      autoCapitalize="characters"
+                      onSubmitEditing={() => handleSaleBarcodeScannedOrEntered(barcodeInput)}
+                    />
+                  </View>
+                  <View style={{ justifyContent: 'flex-end', flexDirection: 'row', gap: 8 }}>
+                    <ErpButton
+                      title="Scan"
+                      icon="barcode-outline"
+                      style={styles.miniBtn}
+                      onPress={() => setScannerFor('sale')}
+                    />
+                  </View>
+                </View>
+              )}
+
+              {pendingBarcode ? (
+                <View style={styles.selectedPill}>
+                  <Ionicons name="barcode-outline" size={15} color={ErpColors.primaryDark} />
+                  <Text style={styles.selectedText}>
+                    Scanned Barcode ({pendingBarcode}) ready — tap Select / + on a battery model above
+                  </Text>
+                </View>
+              ) : null}
+
+              <Pressable
+                onPress={() => setShowManualSerialGrid((prev) => !prev)}
+                style={styles.toggleSerialLink}
+              >
+                <Ionicons
+                  name={showManualSerialGrid ? 'chevron-up' : 'chevron-down'}
+                  size={15}
+                  color={ErpColors.primaryDark}
+                />
+                <Text style={styles.hintNote}>
+                  {showManualSerialGrid
+                    ? 'Hide Individual Serial Number Picker'
+                    : `Pick / Swap Individual Serial Numbers (${availableUnits.length} in stock)`}
+                </Text>
+              </Pressable>
+
+              {showManualSerialGrid ? (
+                <SerialPicker
+                  units={availableUnits}
+                  selectedSerials={selectedSaleSerials}
+                  unitBarcodes={unitBarcodes}
+                  onToggleSerial={toggleSaleSerial}
+                  onScanPress={() => setScannerFor('sale')}
+                  priceMode="retail"
+                  emptyMessage={
+                    isDealer
+                      ? 'No units available in your dealer stock.'
+                      : 'No units currently in shop stock.'
+                  }
+                />
+              ) : null}
             </View>
 
             {/* STEP 3: DISCOUNT, TAX %, PAYMENT & FINAL PAY */}
@@ -800,21 +1336,34 @@ export default function SalesAndOpsScreen() {
               <Text style={styles.fieldGroupLbl}>Payment Method</Text>
               <SegmentedBar
                 value={saleMethod}
-                onChange={setSaleMethod}
+                onChange={(nextMethod) => {
+                  setSaleMethod(nextMethod);
+                  if (nextMethod === 'CREDIT') {
+                    setPaidManuallyEdited(true);
+                    setSalePaidAmount('0');
+                  } else {
+                    setPaidManuallyEdited(false);
+                    setSalePaidAmount(saleNetTotal > 0 ? String(saleNetTotal) : '');
+                  }
+                }}
                 options={PAYMENT_METHOD_OPTIONS}
               />
 
               <View style={styles.twoCol}>
                 <View style={{ flex: 1, minWidth: 160 }}>
                   <ErpInput
-                    label="Paid Amount ₹ (auto = Final Pay)"
+                    label={
+                      saleMethod === 'CREDIT'
+                        ? 'Paid Now ₹ (0 = Full Credit)'
+                        : 'Paid Amount ₹ (auto = Final Pay)'
+                    }
                     value={salePaidAmount}
                     onChangeText={(val) => {
                       setPaidManuallyEdited(true);
                       setSalePaidAmount(val);
                     }}
                     keyboardType="numeric"
-                    placeholder={String(saleNetTotal)}
+                    placeholder={saleMethod === 'CREDIT' ? '0' : String(saleNetTotal)}
                   />
                 </View>
                 <View style={{ flex: 1, minWidth: 160 }}>
@@ -827,7 +1376,34 @@ export default function SalesAndOpsScreen() {
                 </View>
               </View>
 
-              {paidManuallyEdited ? (
+              {saleMethod === 'CREDIT' || saleCreditDue > 0 ? (
+                <>
+                  <ErpInput
+                    label="Credit Reminder / Due Date (YYYY-MM-DD)"
+                    value={saleDueDate}
+                    onChangeText={setSaleDueDate}
+                    placeholder="YYYY-MM-DD"
+                  />
+                  <SegmentedBar
+                    value={saleDueDate}
+                    onChange={setSaleDueDate}
+                    options={[
+                      { value: addDaysIsoDate(7), label: 'Remind +7 Days' },
+                      { value: addDaysIsoDate(15), label: 'Remind +15 Days' },
+                      { value: addDaysIsoDate(30), label: 'Remind +30 Days' },
+                    ]}
+                  />
+                  <View style={styles.creditAlertBox}>
+                    <Ionicons name="alarm-outline" size={18} color={ErpColors.dangerText} />
+                    <Text style={[styles.selectedText, { color: ErpColors.dangerText }]}>
+                      Credit / Balance Due (Baki): {formatCurrency(saleCreditDue)} • Reminder on{' '}
+                      {saleDueDate || 'Due Date'}
+                    </Text>
+                  </View>
+                </>
+              ) : null}
+
+              {paidManuallyEdited && saleMethod !== 'CREDIT' ? (
                 <ErpButton
                   title={`Reset Paid Amount to Final Pay (${formatCurrency(saleNetTotal)})`}
                   variant="outline"
@@ -898,12 +1474,110 @@ export default function SalesAndOpsScreen() {
             />
           </ErpCard>
 
+          {creditReminders.length > 0 ? (
+            <ErpCard
+              title={`Credit / Baki Reminders (${creditReminders.length})`}
+              subtitle="Pending customer credit bills — collect due, remind on WhatsApp, or snooze"
+              icon="alarm-outline"
+            >
+              {creditReminders.map((rem) => (
+                <View key={rem.invoiceId} style={styles.rowCard}>
+                  <View style={{ flex: 1, gap: 3 }}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <Text style={styles.rowTitle}>
+                        {rem.customer.fullName} • {rem.invoiceNumber}
+                      </Text>
+                      <StatusPill
+                        label={
+                          rem.reminderStatus === 'OVERDUE'
+                            ? 'OVERDUE'
+                            : rem.reminderStatus === 'DUE_SOON'
+                              ? 'DUE SOON'
+                              : 'CREDIT DUE'
+                        }
+                        tone={rem.reminderStatus === 'OVERDUE' ? 'danger' : 'warning'}
+                      />
+                    </View>
+                    <Text style={styles.sub}>
+                      {rem.customer.phone} • Paid {formatCurrency(rem.paidAmount)} /{' '}
+                      {formatCurrency(rem.totalAmount)}
+                      {rem.dueDate ? ` • Due: ${formatDate(rem.dueDate)}` : ''}
+                    </Text>
+                  </View>
+                  <View style={{ alignItems: 'flex-end', gap: 6 }}>
+                    <Text style={[styles.amount, { color: ErpColors.dangerText }]}>
+                      Baki {formatCurrency(rem.balanceDue)}
+                    </Text>
+                    <View style={{ flexDirection: 'row', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                      <ErpButton
+                        title="Remind"
+                        icon="logo-whatsapp"
+                        variant="outline"
+                        style={styles.miniBtn}
+                        onPress={() =>
+                          handleSendCreditWhatsapp(
+                            rem.customer.fullName,
+                            rem.customer.phone,
+                            rem.invoiceNumber,
+                            rem.totalAmount,
+                            rem.paidAmount,
+                            rem.balanceDue,
+                            rem.dueDate,
+                          )
+                        }
+                      />
+                      <ErpButton
+                        title="+7d"
+                        variant="outline"
+                        style={styles.miniBtn}
+                        onPress={() => void handleSnoozeDueDate(rem.invoiceId)}
+                      />
+                      <ErpButton
+                        title="Collect"
+                        style={styles.miniBtn}
+                        onPress={() => {
+                          setPayDirection('CUSTOMER_PAYMENT');
+                          setPayTargetId(rem.saleId);
+                          setPayAmount(String(rem.balanceDue));
+                          setTab('payments');
+                        }}
+                      />
+                    </View>
+                  </View>
+                </View>
+              ))}
+            </ErpCard>
+          ) : null}
+
           <ErpCard
-            title={`Saved Bills & Invoices (${sales.length})`}
-            subtitle="Tap Bill to view or print • Tap Pay Due to collect balance"
+            title={`Saved Bills & Invoices (${filteredSavedBills.length})`}
+            subtitle="Search bills or filter unpaid Credit / Baki bills"
             icon="document-text-outline"
+            rightSlot={
+              <ErpButton
+                title="Scan Barcode"
+                icon="barcode-outline"
+                variant="outline"
+                style={styles.miniBtn}
+                onPress={() => setScannerFor('invoice')}
+              />
+            }
           >
-            {sales.map((s) => {
+            <ErpInput
+              label="Search Bills (Customer Name, Phone, or Bill #)"
+              value={billSearch}
+              onChangeText={setBillSearch}
+              placeholder="Search Rajesh, 98765, INV-2026..."
+            />
+            <SegmentedBar
+              value={billFilter}
+              onChange={setBillFilter}
+              options={[
+                { value: 'ALL', label: `All Bills (${sales.length})` },
+                { value: 'CREDIT', label: `Credit / Baki (${unpaidSales.length})` },
+              ]}
+            />
+            {filteredSavedBills.map((s) => {
               const due = Math.max(0, Number(s.totalAmount) - Number(s.paidAmount));
               return (
                 <View key={s.id} style={styles.rowCard}>
@@ -911,8 +1585,8 @@ export default function SalesAndOpsScreen() {
                     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                       <Text style={styles.rowTitle}>{s.invoiceNumber}</Text>
                       <StatusPill
-                        label={s.paymentStatus}
-                        tone={s.paymentStatus === 'PAID' ? 'success' : 'warning'}
+                        label={due > 0 ? `CREDIT DUE ${formatCurrency(due)}` : s.paymentStatus}
+                        tone={due > 0 ? 'warning' : 'success'}
                       />
                     </View>
                     <Text style={styles.sub}>
@@ -921,38 +1595,58 @@ export default function SalesAndOpsScreen() {
                     <Text style={styles.sub}>
                       {s.paymentMethod ?? 'CASH'} • Paid {formatCurrency(s.paidAmount)} /{' '}
                       {formatCurrency(s.totalAmount)}
-                      {due > 0 ? ` • Due ${formatCurrency(due)}` : ''}
+                      {due > 0 && s.invoice?.dueDate ? ` • Reminder: ${formatDate(s.invoice.dueDate)}` : ''}
                       {s.paymentReference ? ` • Ref: ${s.paymentReference}` : ''}
                     </Text>
                     {s.warranties.length > 0 ? (
                       <Text style={styles.warrantyTag}>
-                        Warranty: {s.warranties.map((w) => `${w.warrantyNumber} (${w.durationMonths ?? ''} Months)`).join(', ')}
+                        {s.warranties.length} {s.warranties.length === 1 ? 'Battery' : 'Batteries'} •{' '}
+                        {s.warranties[0].durationMonths ?? 36} Months warranty
                       </Text>
                     ) : null}
                   </View>
 
                   <View style={{ alignItems: 'flex-end', gap: 6 }}>
                     <Text style={styles.amount}>{formatCurrency(s.totalAmount)}</Text>
-                    <View style={{ flexDirection: 'row', gap: 6 }}>
+                    <View style={{ flexDirection: 'row', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
                       <ErpButton
-                        title="Bill"
+                        title="View Bill"
                         icon="document-text-outline"
                         variant="secondary"
                         style={styles.miniBtn}
                         onPress={() => void handleOpenInvoice(s.id)}
                       />
                       {due > 0 ? (
-                        <ErpButton
-                          title="Pay Due"
-                          variant="primary"
-                          style={styles.miniBtn}
-                          onPress={() => {
-                            setPayDirection('CUSTOMER_PAYMENT');
-                            setPayTargetId(s.id);
-                            setPayAmount(String(due));
-                            setTab('payments');
-                          }}
-                        />
+                        <>
+                          <ErpButton
+                            title="Remind"
+                            icon="logo-whatsapp"
+                            variant="outline"
+                            style={styles.miniBtn}
+                            onPress={() =>
+                              handleSendCreditWhatsapp(
+                                s.customer.fullName,
+                                s.customer.phone,
+                                s.invoiceNumber,
+                                Number(s.totalAmount),
+                                Number(s.paidAmount),
+                                due,
+                                s.invoice?.dueDate,
+                              )
+                            }
+                          />
+                          <ErpButton
+                            title="Pay Due"
+                            variant="primary"
+                            style={styles.miniBtn}
+                            onPress={() => {
+                              setPayDirection('CUSTOMER_PAYMENT');
+                              setPayTargetId(s.id);
+                              setPayAmount(String(due));
+                              setTab('payments');
+                            }}
+                          />
+                        </>
                       ) : null}
                     </View>
                   </View>
@@ -988,24 +1682,12 @@ export default function SalesAndOpsScreen() {
                 />
               </View>
             </View>
-            <View style={styles.twoCol}>
-              <View style={{ flex: 1, minWidth: 160 }}>
-                <ErpInput
-                  label="Vehicle Number"
-                  value={custVehicle}
-                  onChangeText={setCustVehicle}
-                  placeholder="MH-12-CD-1122"
-                />
-              </View>
-              <View style={{ flex: 1, minWidth: 160 }}>
-                <ErpInput
-                  label="Address"
-                  value={custAddress}
-                  onChangeText={setCustAddress}
-                  placeholder="City / Street"
-                />
-              </View>
-            </View>
+            <ErpInput
+              label="Address (optional)"
+              value={custAddress}
+              onChangeText={setCustAddress}
+              placeholder="City / Street"
+            />
             <ErpButton
               title="Store Customer Entry"
               icon="checkmark-outline"
@@ -1022,39 +1704,83 @@ export default function SalesAndOpsScreen() {
               label="Search Directory"
               value={custDirSearch}
               onChangeText={setCustDirSearch}
-              placeholder="Search name, phone, or vehicle number..."
+              placeholder="Search name, phone, or battery barcode..."
             />
-            {filteredDirectoryCustomers.map((c) => (
-              <View key={c.id} style={styles.rowCard}>
-                <View style={styles.avatar}>
-                  <Text style={styles.avatarText}>{getInitials(c.fullName)}</Text>
-                </View>
-                <View style={{ flex: 1, gap: 2 }}>
-                  <Text style={styles.rowTitle}>{c.fullName}</Text>
-                  <Text style={styles.sub}>
-                    {c.phone}
-                    {c.vehicleNumber ? ` • ${c.vehicleNumber}` : ''}
-                  </Text>
-                  {c.address ? <Text style={styles.sub}>{c.address}</Text> : null}
-                  {c._count ? (
-                    <Text style={styles.warrantyTag}>
-                      {c._count.sales} bills • {c._count.warranties} warranties
-                    </Text>
+            {filteredDirectoryCustomers.map((c) => {
+              const savedUnits = c.warranties ?? [];
+              const isExpanded = expandedCustomerIds.includes(c.id);
+              return (
+                <View key={c.id} style={styles.custDirCard}>
+                  <View style={styles.rowCardTop}>
+                    <View style={styles.avatar}>
+                      <Text style={styles.avatarText}>{getInitials(c.fullName)}</Text>
+                    </View>
+                    <View style={{ flex: 1, gap: 2 }}>
+                      <Text style={styles.rowTitle}>{c.fullName}</Text>
+                      <Text style={styles.sub}>{c.phone}</Text>
+                      {c.address ? <Text style={styles.sub}>{c.address}</Text> : null}
+                      {c._count ? (
+                        <Text style={styles.warrantyTag}>
+                          {c._count.sales} bills • {c._count.warranties} batteries
+                        </Text>
+                      ) : null}
+                    </View>
+                    <View style={{ flexDirection: 'row', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                      {savedUnits.length > 0 ? (
+                        <ErpButton
+                          title={isExpanded ? 'Hide' : `View (${savedUnits.length})`}
+                          icon={isExpanded ? 'chevron-up-outline' : 'eye-outline'}
+                          variant="outline"
+                          style={styles.miniBtn}
+                          onPress={() =>
+                            setExpandedCustomerIds((prev) =>
+                              prev.includes(c.id)
+                                ? prev.filter((id) => id !== c.id)
+                                : [...prev, c.id],
+                            )
+                          }
+                        />
+                      ) : null}
+                      <ErpButton
+                        title="New Bill"
+                        icon="add-circle-outline"
+                        variant="secondary"
+                        style={styles.miniBtn}
+                        onPress={() => {
+                          setCustomerMode('existing');
+                          setSaleCustomerId(c.id);
+                          setTab('sales');
+                        }}
+                      />
+                    </View>
+                  </View>
+
+                  {isExpanded && savedUnits.length > 0 ? (
+                    <View style={styles.custBarcodeList}>
+                      <Text style={styles.fieldGroupLbl}>
+                        Saved Serials &amp; Barcodes ({savedUnits.length}):
+                      </Text>
+                      {savedUnits.map((w) => (
+                        <View key={w.id} style={styles.custBarcodeRow}>
+                          <View style={{ flex: 1 }}>
+                            <Text style={styles.sub}>
+                              <Text style={{ fontWeight: '800', color: ErpColors.primaryDark }}>
+                                {w.batteryUnit.barcode || w.batteryUnit.serialNumber}
+                              </Text>{' '}
+                              • {w.product.name} ({w.durationMonths}m)
+                            </Text>
+                            <Text style={styles.sub}>
+                              Serial: {w.batteryUnit.serialNumber}
+                              {w.sale?.invoiceNumber ? ` • Bill: ${w.sale.invoiceNumber}` : ''}
+                            </Text>
+                          </View>
+                        </View>
+                      ))}
+                    </View>
                   ) : null}
                 </View>
-                <ErpButton
-                  title="New Bill"
-                  icon="add-circle-outline"
-                  variant="secondary"
-                  style={styles.miniBtn}
-                  onPress={() => {
-                    setCustomerMode('existing');
-                    setSaleCustomerId(c.id);
-                    setTab('sales');
-                  }}
-                />
-              </View>
-            ))}
+              );
+            })}
           </ErpCard>
         </>
       ) : null}
@@ -1172,7 +1898,17 @@ export default function SalesAndOpsScreen() {
               <Text style={styles.fieldGroupLbl}>Payment Method</Text>
               <SegmentedBar
                 value={purMethod}
-                onChange={setPurMethod}
+                onChange={(nextMethod) => {
+                  setPurMethod(nextMethod);
+                  if (nextMethod === 'CREDIT') {
+                    setPurPaid('0');
+                  } else {
+                    const est =
+                      Math.max(1, Number(purQty || 1)) *
+                      Number(products.find((p) => p.id === purProductId)?.purchasePrice ?? 0);
+                    setPurPaid(String(est));
+                  }
+                }}
                 options={PAYMENT_METHOD_OPTIONS}
               />
               <View style={styles.twoCol}>
@@ -1358,6 +2094,7 @@ export default function SalesAndOpsScreen() {
       <InvoiceModal
         invoice={activeInvoice}
         onClose={() => setActiveInvoice(null)}
+        onSnoozeDue={(invoiceId) => void handleSnoozeDueDate(invoiceId)}
         onCollectDue={(saleId, remaining) => {
           setActiveInvoice(null);
           setPayDirection('CUSTOMER_PAYMENT');
@@ -1369,11 +2106,40 @@ export default function SalesAndOpsScreen() {
 
       <QrScannerModal
         visible={scannerFor !== null}
-        title="Scan Battery QR to Select"
+        multiScan={scannerFor === 'sale'}
+        scannedCount={scannedBarcodeCount}
+        targetCount={selectedSaleSerials.length}
+        title={
+          scannerFor === 'invoice'
+            ? 'Scan Battery Barcode to View Bill'
+            : scannerFor?.startsWith('unit-scan:')
+              ? `Scan Barcode for ${scannerFor.replace('unit-scan:', '')}`
+              : scannerFor === 'sale'
+                ? 'Multi-Scan Battery Barcodes for Bill'
+                : 'Scan Battery Barcode'
+        }
         onClose={() => setScannerFor(null)}
         onScanned={(code) => {
+          if (scannerFor === 'invoice') {
+            void handleOpenInvoice(code);
+            return;
+          }
+          if (scannerFor?.startsWith('unit-scan:')) {
+            const targetSerial = scannerFor.replace('unit-scan:', '');
+            setUnitBarcodes((prev) => ({ ...prev, [targetSerial]: code }));
+            setMsg({
+              text: `Barcode "${code}" saved onto battery ${targetSerial}.`,
+              tone: 'success',
+            });
+            return;
+          }
+          if (scannerFor === 'sale') {
+            handleSaleBarcodeScannedOrEntered(code);
+            return;
+          }
           const match = availableUnits.find(
             (u) =>
+              (u.barcode && u.barcode.toUpperCase() === code.toUpperCase()) ||
               u.serialNumber.toUpperCase() === code.toUpperCase() ||
               u.qrCodeId.toUpperCase() === code.toUpperCase(),
           );
@@ -1384,14 +2150,8 @@ export default function SalesAndOpsScreen() {
             });
             return;
           }
-          if (scannerFor === 'sale') {
-            if (!selectedSaleSerials.includes(match.serialNumber)) {
-              setSelectedSaleSerials((prev) => [...prev, match.serialNumber]);
-            }
-          } else if (scannerFor === 'transfer') {
-            if (!selectedTransferSerials.includes(match.serialNumber)) {
-              setSelectedTransferSerials((prev) => [...prev, match.serialNumber]);
-            }
+          if (!selectedTransferSerials.includes(match.serialNumber)) {
+            setSelectedTransferSerials((prev) => [...prev, match.serialNumber]);
           }
         }}
       />
@@ -1562,4 +2322,170 @@ const styles = StyleSheet.create({
   rowTitle: { fontSize: 14, fontWeight: '700', color: ErpColors.textPrimary },
   amount: { fontSize: 15, fontWeight: '800', color: ErpColors.primaryDark },
   miniBtn: { paddingVertical: 6, paddingHorizontal: 11 },
+  productQtyList: { gap: 8 },
+  productQtyCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: ErpColors.border,
+    borderRadius: 12,
+    padding: 10,
+  },
+  productQtyCardActive: {
+    backgroundColor: ErpColors.primarySoft,
+    borderColor: ErpColors.primaryBorder,
+  },
+  qtyControl: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  qtyBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 8,
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: ErpColors.primaryBorder,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  qtyBtnDisabled: {
+    opacity: 0.45,
+    borderColor: ErpColors.border,
+  },
+  qtyInput: {
+    width: 42,
+    height: 32,
+    borderWidth: 1,
+    borderColor: ErpColors.border,
+    borderRadius: 8,
+    backgroundColor: '#FFFFFF',
+    textAlign: 'center',
+    fontSize: 13,
+    fontWeight: '800',
+    color: ErpColors.textPrimary,
+  },
+  cartContainer: {
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: ErpColors.primaryBorder,
+    borderRadius: 14,
+    padding: 12,
+    gap: 10,
+  },
+  cartGroupCard: {
+    backgroundColor: ErpColors.surfaceMuted,
+    borderWidth: 1,
+    borderColor: ErpColors.border,
+    borderRadius: 12,
+    padding: 10,
+    gap: 8,
+  },
+  unitSlotRow: {
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: ErpColors.border,
+    borderRadius: 10,
+    padding: 8,
+    gap: 6,
+  },
+  unitSlotHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  unitSlotTitle: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: ErpColors.textPrimary,
+  },
+  slotBtn: {
+    paddingVertical: 4,
+    paddingHorizontal: 8,
+    minHeight: 30,
+  },
+  unitSlotInputs: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  slotBarcodeInput: {
+    flex: 1,
+    borderWidth: 1,
+    borderColor: ErpColors.border,
+    backgroundColor: ErpColors.surfaceMuted,
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    fontSize: 12,
+    fontWeight: '700',
+    color: ErpColors.textPrimary,
+  },
+  slotPhotoThumb: {
+    width: 44,
+    height: 44,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: ErpColors.border,
+  },
+  toggleSerialLink: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingVertical: 4,
+  },
+  custDirCard: {
+    backgroundColor: ErpColors.surfaceMuted,
+    borderWidth: 1,
+    borderColor: ErpColors.border,
+    borderRadius: 14,
+    padding: 12,
+    gap: 10,
+  },
+  rowCardTop: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    gap: 10,
+  },
+  custBarcodeList: {
+    borderTopWidth: 1,
+    borderTopColor: ErpColors.border,
+    paddingTop: 8,
+    gap: 6,
+  },
+  custBarcodeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: ErpColors.border,
+    borderRadius: 10,
+    padding: 8,
+  },
+  custBarcodeThumb: {
+    width: 40,
+    height: 40,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: ErpColors.border,
+  },
+  creditAlertBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: ErpColors.dangerBg,
+    borderWidth: 1,
+    borderColor: ErpColors.dangerBorder,
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
 });

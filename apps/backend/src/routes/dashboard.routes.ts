@@ -13,7 +13,7 @@ dashboardRouter.get(
     const user = req.user!;
 
     if (user.role === USER_ROLES.DEALER && user.dealerId) {
-      const [dealer, stockRows, sales, unitsWithDealer] = await Promise.all([
+      const [dealer, stockRows, sales, unitsWithDealer, dealerCreditInvoices] = await Promise.all([
         prisma.dealer.findUnique({ where: { id: user.dealerId } }),
         prisma.dealerStock.findMany({
           where: { dealerId: user.dealerId },
@@ -28,10 +28,41 @@ dashboardRouter.get(
         prisma.batteryUnit.count({
           where: { dealerId: user.dealerId, status: 'WITH_DEALER' },
         }),
+        prisma.invoice.findMany({
+          where: {
+            sale: {
+              dealerId: user.dealerId,
+              paymentStatus: { in: ['PARTIAL', 'UNPAID'] },
+            },
+          },
+          orderBy: [{ dueDate: 'asc' }, { issuedAt: 'asc' }],
+          take: 10,
+          include: { sale: { include: { customer: true } } },
+        }),
       ]);
 
       const totalStockQty = stockRows.reduce((sum, row) => sum + row.quantity, 0);
       const totalSalesAmount = sales.reduce((sum, s) => sum + Number(s.totalAmount), 0);
+      const nowMs = Date.now();
+      const creditReminders = dealerCreditInvoices
+        .map((inv) => {
+          const balanceDue = Math.max(0, Number(inv.sale.totalAmount) - Number(inv.sale.paidAmount));
+          const dueAt = inv.dueDate ?? inv.issuedAt;
+          const diffDays = Math.ceil((dueAt.getTime() - nowMs) / (1000 * 60 * 60 * 24));
+          return {
+            invoiceId: inv.id,
+            invoiceNumber: inv.invoiceNumber,
+            saleId: inv.saleId,
+            customer: inv.sale.customer,
+            totalAmount: Number(inv.sale.totalAmount),
+            paidAmount: Number(inv.sale.paidAmount),
+            balanceDue,
+            dueDate: inv.dueDate ? inv.dueDate.toISOString() : null,
+            reminderStatus: diffDays <= 0 ? 'OVERDUE' : diffDays <= 3 ? 'DUE_SOON' : 'OPEN',
+            daysLeft: diffDays,
+          };
+        })
+        .filter((r) => r.balanceDue > 0.01);
 
       res.json({
         success: true,
@@ -44,9 +75,11 @@ dashboardRouter.get(
             recentSalesCount: sales.length,
             recentSalesAmount: totalSalesAmount,
             outstandingBalance: Number(dealer?.outstandingBalance ?? 0),
+            customerCreditDue: creditReminders.reduce((sum, r) => sum + r.balanceDue, 0),
           },
           dealerStocks: stockRows,
           recentSales: sales,
+          creditReminders,
         },
       });
       return;
@@ -58,10 +91,12 @@ dashboardRouter.get(
       activeWarranties,
       openClaims,
       salesAgg,
+      purchasesAgg,
       dealersAgg,
       suppliersAgg,
       recentSales,
       unitCounts,
+      shopCreditInvoices,
     ] = await Promise.all([
       prisma.batteryProduct.findMany({
         where: { isActive: true },
@@ -71,6 +106,7 @@ dashboardRouter.get(
       prisma.warranty.count({ where: { status: 'ACTIVE' } }),
       prisma.warrantyClaim.count({ where: { status: { in: ['PENDING', 'APPROVED'] } } }),
       prisma.sale.aggregate({ _sum: { totalAmount: true, paidAmount: true }, _count: true }),
+      prisma.purchase.aggregate({ _sum: { totalAmount: true, paidAmount: true }, _count: true }),
       prisma.dealer.aggregate({ _sum: { outstandingBalance: true }, _count: true }),
       prisma.supplier.aggregate({ _sum: { outstandingPayable: true } }),
       prisma.sale.findMany({
@@ -86,10 +122,42 @@ dashboardRouter.get(
         by: ['status'],
         _count: true,
       }),
+      prisma.invoice.findMany({
+        where: {
+          sale: { paymentStatus: { in: ['PARTIAL', 'UNPAID'] } },
+        },
+        orderBy: [{ dueDate: 'asc' }, { issuedAt: 'asc' }],
+        take: 15,
+        include: { sale: { include: { customer: true } } },
+      }),
     ]);
 
     const totalShopStock = products.reduce((sum, p) => sum + p.shopStockQty, 0);
     const lowStockProducts = products.filter((p) => p.shopStockQty <= p.lowStockThreshold);
+    const grossSales = Number(salesAgg._sum.totalAmount ?? 0);
+    const totalPurchases = Number(purchasesAgg._sum.totalAmount ?? 0);
+    const totalRevenue = Number((grossSales - totalPurchases).toFixed(2));
+    const customerCreditDue = Number((grossSales - Number(salesAgg._sum.paidAmount ?? 0)).toFixed(2));
+    const nowMs = Date.now();
+    const creditReminders = shopCreditInvoices
+      .map((inv) => {
+        const balanceDue = Math.max(0, Number(inv.sale.totalAmount) - Number(inv.sale.paidAmount));
+        const dueAt = inv.dueDate ?? inv.issuedAt;
+        const diffDays = Math.ceil((dueAt.getTime() - nowMs) / (1000 * 60 * 60 * 24));
+        return {
+          invoiceId: inv.id,
+          invoiceNumber: inv.invoiceNumber,
+          saleId: inv.saleId,
+          customer: inv.sale.customer,
+          totalAmount: Number(inv.sale.totalAmount),
+          paidAmount: Number(inv.sale.paidAmount),
+          balanceDue,
+          dueDate: inv.dueDate ? inv.dueDate.toISOString() : null,
+          reminderStatus: diffDays <= 0 ? 'OVERDUE' : diffDays <= 3 ? 'DUE_SOON' : 'OPEN',
+          daysLeft: diffDays,
+        };
+      })
+      .filter((r) => r.balanceDue > 0.01);
 
     res.json({
       success: true,
@@ -101,8 +169,12 @@ dashboardRouter.get(
           activeWarranties,
           openClaims,
           totalSalesCount: salesAgg._count,
-          totalRevenue: Number(salesAgg._sum.totalAmount ?? 0),
+          totalPurchasesCount: purchasesAgg._count,
+          grossSales,
+          totalPurchases,
+          totalRevenue,
           totalCollected: Number(salesAgg._sum.paidAmount ?? 0),
+          customerCreditDue,
           dealerReceivables: Number(dealersAgg._sum.outstandingBalance ?? 0),
           supplierPayables: Number(suppliersAgg._sum.outstandingPayable ?? 0),
           totalDealers: dealersAgg._count,
@@ -110,6 +182,7 @@ dashboardRouter.get(
         unitStatusBreakdown: unitCounts.map((u) => ({ status: u.status, count: u._count })),
         lowStockProducts,
         recentSales,
+        creditReminders,
       },
     });
   }),

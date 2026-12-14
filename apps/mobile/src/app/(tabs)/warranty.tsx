@@ -1,5 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import { USER_ROLES, type PublicWarrantyLookup } from '@batterypro/shared';
+import { useFocusEffect } from 'expo-router';
 import { useCallback, useEffect, useState } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 
@@ -7,6 +8,7 @@ import { ErpButton } from '@/components/ErpButton';
 import { ErpCard } from '@/components/ErpCard';
 import { ErpInput } from '@/components/ErpInput';
 import { ErpScreen, KpiTile } from '@/components/ErpScreen';
+import { InvoiceModal, type InvoiceDetail } from '@/components/InvoiceModal';
 import { QrScannerModal } from '@/components/QrScannerModal';
 import { SegmentedBar, formatCurrency, formatDate } from '@/components/SegmentedBar';
 import { SerialPicker, type PickableUnit } from '@/components/SerialPicker';
@@ -20,6 +22,8 @@ type WarrantyTab = 'lookup' | 'warranties' | 'claims';
 interface WarrantyRecoveryCheck {
   unit: {
     serialNumber: string;
+    barcode?: string | null;
+    barcodePhotoUrl?: string | null;
     qrCodeId: string;
     status: string;
     locationType: string;
@@ -32,13 +36,30 @@ interface WarrantyRecoveryCheck {
     address?: string | null;
   } | null;
   sale: {
+    id?: string;
+    invoiceId?: string | null;
     invoiceNumber: string;
+    saleChannel?: string;
     soldAt: string;
+    subtotal?: number;
+    discount?: number;
+    taxAmount?: number;
     totalAmount: number;
     paidAmount: number;
+    balanceDue?: number;
     paymentStatus: string;
     paymentMethod: string;
     paymentReference?: string | null;
+    totalBatteriesInBill?: number;
+    items?: Array<{
+      id: string;
+      productName: string;
+      companyName: string;
+      quantity: number;
+      unitPrice: number;
+      lineTotal: number;
+      barcodes: string[];
+    }>;
   } | null;
   warranty: {
     warrantyNumber: string;
@@ -111,6 +132,7 @@ export default function WarrantyScreen() {
   const [activeClaimForReplace, setActiveClaimForReplace] = useState<string | null>(null);
   const [claimEligibility, setClaimEligibility] = useState<PublicWarrantyLookup | null>(null);
   const [loading, setLoading] = useState(false);
+  const [activeInvoice, setActiveInvoice] = useState<InvoiceDetail | null>(null);
   const [msg, setMsg] = useState<{ text: string; tone: 'success' | 'error' } | null>(null);
 
   const loadData = useCallback(async () => {
@@ -140,6 +162,27 @@ export default function WarrantyScreen() {
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  useFocusEffect(
+    useCallback(() => {
+      void loadData();
+    }, [loadData]),
+  );
+
+  async function handleOpenFullBill(invoiceKey: string) {
+    if (!token || !invoiceKey) return;
+    try {
+      const inv = await apiRequest<InvoiceDetail>(`/api/invoices/${encodeURIComponent(invoiceKey)}`, {
+        token,
+      });
+      setActiveInvoice(inv);
+    } catch (err) {
+      setMsg({
+        text: err instanceof Error ? err.message : 'Unable to open complete bill',
+        tone: 'error',
+      });
+    }
+  }
 
   async function handleLookup(target = scanCode) {
     if (!token || !target.trim()) return;
@@ -255,7 +298,7 @@ export default function WarrantyScreen() {
         value={tab}
         onChange={setTab}
         options={[
-          { value: 'lookup', label: 'QR Warranty Check' },
+          { value: 'lookup', label: 'Barcode Check' },
           { value: 'warranties', label: `Warranties (${warranties.length})` },
           { value: 'claims', label: `Claims (${claims.length})` },
         ]}
@@ -287,17 +330,17 @@ export default function WarrantyScreen() {
       {tab === 'lookup' ? (
         <>
           <ErpCard
-            title="Customer / Dealer Warranty Check"
-            subtitle="Scan QR or enter Serial, Warranty No., or Customer Phone to see if Warranty is ACTIVE"
-            icon="qr-code-outline"
+            title="Scan Battery Barcode • Customer & Warranty Check"
+            subtitle="Scan the battery barcode or enter its Serial Number to see exact battery, warranty & bill record"
+            icon="barcode-outline"
           >
             <ErpButton
-              title="Scan Battery QR Code (Camera / Image)"
+              title="Scan Battery Barcode (Camera / USB / Image)"
               icon="scan-outline"
               onPress={() => setScannerTarget('lookup')}
             />
             <ErpInput
-              label="Serial No., QR ID, Warranty No., or Customer Phone"
+              label="Battery Barcode or Serial Number"
               value={scanCode}
               onChangeText={setScanCode}
               autoCapitalize="characters"
@@ -327,22 +370,13 @@ export default function WarrantyScreen() {
                   void handleLookup('EXD55-2026-EXP1');
                 }}
               />
-              <ErpButton
-                title="Phone Search Sample"
-                variant="outline"
-                style={styles.sampleBtn}
-                onPress={() => {
-                  setScanCode('+91-9898011223');
-                  void handleLookup('+91-9898011223');
-                }}
-              />
             </View>
           </ErpCard>
 
           {recoveryResult ? (
             <ErpCard
               title={recoveryResult.unit.product.name}
-              subtitle={`${recoveryResult.unit.product.company.name} • Serial: ${recoveryResult.unit.serialNumber}`}
+              subtitle={`${recoveryResult.unit.product.company.name} • ${recoveryResult.unit.product.capacityAh}Ah/${recoveryResult.unit.product.voltage}V • Barcode: ${recoveryResult.unit.barcode || recoveryResult.unit.serialNumber} • Serial: ${recoveryResult.unit.serialNumber}`}
               icon="shield-checkmark-outline"
               rightSlot={
                 <StatusPill
@@ -419,9 +453,9 @@ export default function WarrantyScreen() {
                 <>
                   <View style={styles.kpiRow}>
                     <KpiTile
-                      label="Customer"
+                      label="Buyer / Customer Record"
                       value={recoveryResult.customer.fullName}
-                      hint={`${recoveryResult.customer.phone}${recoveryResult.customer.vehicleNumber ? ` • ${recoveryResult.customer.vehicleNumber}` : ''}`}
+                      hint={`${recoveryResult.customer.phone}${recoveryResult.customer.address ? ` • ${recoveryResult.customer.address}` : ''}`}
                       icon="person-outline"
                       tone="blue"
                     />
@@ -452,6 +486,37 @@ export default function WarrantyScreen() {
                       }
                       icon="time-outline"
                       tone={recoveryResult.warranty.isCurrentlyValid ? 'emerald' : 'rose'}
+                    />
+                  </View>
+
+                  <View style={styles.replaceBox}>
+                    <Text style={styles.replaceTitle}>
+                      Complete Bill Summary ({recoveryResult.sale.totalBatteriesInBill ?? 1} Batteries in Bill{' '}
+                      {recoveryResult.sale.invoiceNumber})
+                    </Text>
+                    <Text style={styles.sub}>
+                      Bill Total: {formatCurrency(recoveryResult.sale.totalAmount)} • Paid:{' '}
+                      {formatCurrency(recoveryResult.sale.paidAmount)} • Balance:{' '}
+                      {formatCurrency(
+                        recoveryResult.sale.balanceDue ??
+                          Math.max(0, recoveryResult.sale.totalAmount - recoveryResult.sale.paidAmount),
+                      )}
+                    </Text>
+                    {(recoveryResult.sale.items ?? []).map((item) => (
+                      <Text key={item.id} style={styles.sub}>
+                        • {item.productName} × {item.quantity} ({formatCurrency(item.lineTotal)}) — Barcodes:{' '}
+                        {item.barcodes.join(', ')}
+                      </Text>
+                    ))}
+                    <ErpButton
+                      title={`Open Complete Bill (${recoveryResult.sale.invoiceNumber})`}
+                      icon="document-text-outline"
+                      variant="secondary"
+                      onPress={() =>
+                        void handleOpenFullBill(
+                          recoveryResult.sale?.invoiceId || recoveryResult.sale?.invoiceNumber || '',
+                        )
+                      }
                     />
                   </View>
 
@@ -733,6 +798,7 @@ export default function WarrantyScreen() {
           if (scannerTarget === 'replace') {
             const match = shopUnits.find(
               (u) =>
+                (u.barcode && u.barcode.toUpperCase() === scannedCode.toUpperCase()) ||
                 u.serialNumber.toUpperCase() === scannedCode.toUpperCase() ||
                 u.qrCodeId.toUpperCase() === scannedCode.toUpperCase(),
             );
@@ -753,6 +819,8 @@ export default function WarrantyScreen() {
           }
         }}
       />
+
+      <InvoiceModal invoice={activeInvoice} onClose={() => setActiveInvoice(null)} />
     </ErpScreen>
   );
 }
@@ -802,6 +870,23 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   replaceTitle: { fontSize: 13, fontWeight: '700', color: ErpColors.primaryDark },
+  photoBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    backgroundColor: ErpColors.surfaceMuted,
+    borderWidth: 1,
+    borderColor: ErpColors.border,
+    borderRadius: 12,
+    padding: 10,
+  },
+  savedBarcodePhoto: {
+    width: 68,
+    height: 68,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: ErpColors.border,
+  },
   replacedTag: { fontSize: 12, fontWeight: '700', color: ErpColors.successText },
   rowTitle: { fontSize: 14, fontWeight: '700', color: ErpColors.textPrimary },
   sub: { fontSize: 12, color: ErpColors.textSecondary },

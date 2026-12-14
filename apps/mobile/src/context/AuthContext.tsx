@@ -13,6 +13,7 @@ export interface ErpUser {
   phone?: string | null;
   role: UserRole;
   dealerId?: string | null;
+  lastLoginAt?: string | null;
   dealer?: {
     id: string;
     name: string;
@@ -26,6 +27,7 @@ interface AuthContextValue {
   user: ErpUser | null;
   loading: boolean;
   login: (email: string, password: string) => Promise<void>;
+  adminLogin: (email: string, password: string, adminPin: string) => Promise<void>;
   logout: () => Promise<void>;
 }
 
@@ -55,15 +57,33 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     })();
   }, []);
 
-  const login = useCallback(async (email: string, password: string) => {
-    const res = await apiRequest<{ token: string; user: ErpUser }>('/api/auth/login', {
-      method: 'POST',
-      body: { email, password },
-    });
+  const persistSession = useCallback(async (res: { token: string; user: ErpUser }) => {
     setToken(res.token);
     setUser(res.user);
     await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(res));
   }, []);
+
+  const login = useCallback(
+    async (email: string, password: string) => {
+      const res = await apiRequest<{ token: string; user: ErpUser }>('/api/auth/login', {
+        method: 'POST',
+        body: { email, password },
+      });
+      await persistSession(res);
+    },
+    [persistSession],
+  );
+
+  const adminLogin = useCallback(
+    async (email: string, password: string, adminPin: string) => {
+      const res = await apiRequest<{ token: string; user: ErpUser }>('/api/auth/admin/login', {
+        method: 'POST',
+        body: { email, password, adminPin },
+      });
+      await persistSession(res);
+    },
+    [persistSession],
+  );
 
   const logout = useCallback(async () => {
     setToken(null);
@@ -72,7 +92,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   return (
-    <AuthContext.Provider value={{ token, user, loading, login, logout }}>
+    <AuthContext.Provider value={{ token, user, loading, login, adminLogin, logout }}>
       {children}
     </AuthContext.Provider>
   );

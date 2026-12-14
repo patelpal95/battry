@@ -46,29 +46,29 @@ export default function PublicWarrantyScreen() {
     <ErpScreen>
       <View style={styles.banner}>
         <StatusPill label="PUBLIC CUSTOMER PORTAL • NO LOGIN REQUIRED" tone="info" />
-        <Text style={styles.title}>QR & Serial Warranty Verification</Text>
+        <Text style={styles.title}>Battery Barcode &amp; Serial Verification</Text>
         <Text style={styles.subtitle}>
-          Scan the permanent QR sticker on your battery or enter its serial number to verify official coverage.
+          Scan the barcode printed on your battery or enter its serial number to verify official coverage.
         </Text>
       </View>
 
       <ErpCard
         title="Verify Your Battery"
-        subtitle="Use your camera, upload a QR image, or enter the serial number"
-        icon="qr-code-outline"
+        subtitle="Use your camera, USB scanner, or enter the battery barcode / serial"
+        icon="barcode-outline"
       >
         <ErpButton
-          title="Scan Battery QR Code (Camera / Image)"
+          title="Scan Battery Barcode (Camera / USB / Image)"
           icon="scan-outline"
           onPress={() => setScannerOpen(true)}
         />
 
         <ErpInput
-          label="Or Enter Serial Number / Permanent QR ID"
+          label="Or Enter Battery Barcode / Serial Number"
           value={code}
           onChangeText={setCode}
           autoCapitalize="characters"
-          placeholder="EXD55-2026-006 or BPRO-QR-EXD55-006"
+          placeholder="EXD55-2026-006"
         />
 
         <ErpButton

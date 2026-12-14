@@ -54,9 +54,9 @@ export function WarrantyCertificate({ data }: { data: PublicWarrantyLookup }) {
           tone="blue"
         />
         <KpiTile
-          label="Permanent QR ID"
-          value={data.qrCodeId}
-          icon="qr-code-outline"
+          label="Battery Barcode"
+          value={data.barcode || data.serialNumber}
+          icon="barcode-outline"
           tone="blue"
         />
       </View>

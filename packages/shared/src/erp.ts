@@ -39,6 +39,7 @@ export const PAYMENT_METHODS = {
   UPI: 'UPI',
   CARD: 'CARD',
   BANK_TRANSFER: 'BANK_TRANSFER',
+  CREDIT: 'CREDIT',
 } as const;
 
 export type PaymentMethod = (typeof PAYMENT_METHODS)[keyof typeof PAYMENT_METHODS];
@@ -73,6 +74,8 @@ export type ClaimStatus = (typeof CLAIM_STATUSES)[keyof typeof CLAIM_STATUSES];
 export interface PublicWarrantyLookup {
   found: boolean;
   serialNumber: string;
+  barcode?: string | null;
+  barcodePhotoUrl?: string | null;
   qrCodeId: string;
   unitStatus: BatteryUnitStatus;
   locationType: StockLocationType;

@@ -11,6 +11,8 @@ import {
   HttpError,
   addMonths,
   asyncHandler,
+  buildInvoiceUnitBarcodes,
+  buildRequestOrigin,
   generateDocNumber,
   generatePermanentQrId,
 } from '../utils/codes';
@@ -92,7 +94,7 @@ operationsRouter.post(
     const items = Array.isArray(req.body?.items) ? req.body.items : [];
     const paidAmount = Math.max(0, Number(req.body?.paidAmount ?? 0));
     const rawMethod = String(req.body?.paymentMethod ?? 'BANK_TRANSFER').toUpperCase();
-    const paymentMethod: PaymentMethod = ['CASH', 'UPI', 'CARD', 'BANK_TRANSFER'].includes(rawMethod)
+    const paymentMethod: PaymentMethod = ['CASH', 'UPI', 'CARD', 'BANK_TRANSFER', 'CREDIT'].includes(rawMethod)
       ? (rawMethod as PaymentMethod)
       : 'BANK_TRANSFER';
     const paymentReference = req.body?.paymentReference
@@ -123,18 +125,45 @@ operationsRouter.post(
         unitCost: number;
         lineTotal: number;
         serialNumbers: string[];
+        barcodes: string[];
       }> = [];
 
       const seenSerials = new Set<string>();
 
       for (const rawItem of items) {
         const productId = String(rawItem?.productId ?? '');
-        const serialNumbers: string[] = Array.isArray(rawItem?.serialNumbers)
+        let serialNumbers: string[] = Array.isArray(rawItem?.serialNumbers)
           ? rawItem.serialNumbers.map((s: unknown) => String(s).trim().toUpperCase()).filter(Boolean)
           : [];
+        const requestedQty = Number(rawItem?.quantity ?? 0);
 
-        if (!productId || serialNumbers.length === 0) {
-          throw new HttpError(400, 'Each purchase item requires productId and serialNumbers[]');
+        if (!productId || (serialNumbers.length === 0 && (!Number.isInteger(requestedQty) || requestedQty <= 0))) {
+          throw new HttpError(
+            400,
+            'Each purchase item requires productId and either serialNumbers[] or positive quantity',
+          );
+        }
+
+        if (requestedQty > 500 || serialNumbers.length > 500) {
+          throw new HttpError(400, 'Maximum 500 batteries per purchase item');
+        }
+
+        const product = await tx.batteryProduct.findUnique({ where: { id: productId } });
+        if (!product) {
+          throw new HttpError(404, `Battery product not found: ${productId}`);
+        }
+
+        // Auto-generate unique serials if user purchased by quantity without typing serials
+        if (serialNumbers.length === 0) {
+          const prefix = (product.sku || 'BPRO')
+            .replace(/[^A-Za-z0-9]/g, '')
+            .slice(0, 6)
+            .toUpperCase();
+          const batchStamp = `${Date.now().toString().slice(-5)}${Math.floor(10 + Math.random() * 89)}`;
+          serialNumbers = Array.from(
+            { length: requestedQty },
+            (_, idx) => `${prefix}-${batchStamp}-${String(idx + 1).padStart(2, '0')}`,
+          );
         }
 
         for (const sn of serialNumbers) {
@@ -142,11 +171,6 @@ operationsRouter.post(
             throw new HttpError(400, `Duplicate serial number in request: ${sn}`);
           }
           seenSerials.add(sn);
-        }
-
-        const product = await tx.batteryProduct.findUnique({ where: { id: productId } });
-        if (!product) {
-          throw new HttpError(404, `Battery product not found: ${productId}`);
         }
 
         const unitCost =
@@ -169,6 +193,10 @@ operationsRouter.post(
         const lineTotal = unitCost * quantity;
         totalAmount += lineTotal;
 
+        const rawBarcodes: string[] = Array.isArray(rawItem?.barcodes)
+          ? rawItem.barcodes.map((b: unknown) => String(b).trim())
+          : [];
+
         preparedItems.push({
           productId,
           quantity,
@@ -176,6 +204,7 @@ operationsRouter.post(
           unitCost,
           lineTotal,
           serialNumbers,
+          barcodes: rawBarcodes,
         });
       }
 
@@ -188,6 +217,20 @@ operationsRouter.post(
           409,
           `Serial number(s) already exist: ${existingSerials.map((u) => u.serialNumber).join(', ')}`,
         );
+      }
+
+      const suppliedBarcodes = preparedItems.flatMap((p) => p.barcodes).filter(Boolean);
+      if (suppliedBarcodes.length > 0) {
+        const existingBarcodes = await tx.batteryUnit.findMany({
+          where: { barcode: { in: suppliedBarcodes, mode: 'insensitive' } },
+          select: { barcode: true },
+        });
+        if (existingBarcodes.length > 0) {
+          throw new HttpError(
+            409,
+            `Barcode(s) already exist: ${existingBarcodes.map((u) => u.barcode).join(', ')}`,
+          );
+        }
       }
 
       const purchase = await tx.purchase.create({
@@ -216,10 +259,13 @@ operationsRouter.post(
           },
         });
 
-        for (const serialNumber of item.serialNumbers) {
+        for (let idx = 0; idx < item.serialNumbers.length; idx++) {
+          const serialNumber = item.serialNumbers[idx];
+          const suppliedBarcode = item.barcodes[idx]?.trim() || null;
           await tx.batteryUnit.create({
             data: {
               serialNumber,
+              barcode: suppliedBarcode,
               qrCodeId: generatePermanentQrId(serialNumber),
               productId: item.productId,
               warrantyMonths: item.warrantyMonths,
@@ -355,8 +401,30 @@ operationsRouter.post(
   asyncHandler(async (req: AuthenticatedRequest, res) => {
     const dealerId = String(req.params.id);
     const serialNumbers: string[] = Array.isArray(req.body?.serialNumbers)
-      ? req.body.serialNumbers.map((s: unknown) => String(s).trim().toUpperCase()).filter(Boolean)
+      ? req.body.serialNumbers.map((s: unknown) => String(s).trim()).filter(Boolean)
       : [];
+    const rawUnitBarcodes =
+      req.body?.unitBarcodes && typeof req.body.unitBarcodes === 'object'
+        ? (req.body.unitBarcodes as Record<string, unknown>)
+        : {};
+    const unitBarcodesMap = new Map<string, string>();
+    for (const [key, val] of Object.entries(rawUnitBarcodes)) {
+      const cleanBarcode = String(val ?? '').trim();
+      if (cleanBarcode) {
+        unitBarcodesMap.set(key.trim().toUpperCase(), cleanBarcode);
+      }
+    }
+    const rawUnitPhotos =
+      req.body?.unitBarcodePhotos && typeof req.body.unitBarcodePhotos === 'object'
+        ? (req.body.unitBarcodePhotos as Record<string, unknown>)
+        : {};
+    const unitBarcodePhotosMap = new Map<string, string>();
+    for (const [key, val] of Object.entries(rawUnitPhotos)) {
+      const photo = typeof val === 'string' ? val.trim() : '';
+      if (photo && photo.length <= 2_500_000) {
+        unitBarcodePhotosMap.set(key.trim().toUpperCase(), photo);
+      }
+    }
     const notes = req.body?.notes ? String(req.body.notes).trim() : null;
 
     if (serialNumbers.length === 0) {
@@ -485,13 +553,41 @@ operationsRouter.get(
             OR: [
               { fullName: { contains: q, mode: 'insensitive' } },
               { phone: { contains: q, mode: 'insensitive' } },
-              { vehicleNumber: { contains: q, mode: 'insensitive' } },
+              {
+                warranties: {
+                  some: {
+                    batteryUnit: {
+                      OR: [
+                        { barcode: { contains: q, mode: 'insensitive' } },
+                        { serialNumber: { contains: q, mode: 'insensitive' } },
+                      ],
+                    },
+                  },
+                },
+              },
             ],
           }
         : undefined,
       orderBy: { createdAt: 'desc' },
       take: 100,
-      include: { _count: { select: { sales: true, warranties: true } } },
+      include: {
+        _count: { select: { sales: true, warranties: true } },
+        warranties: {
+          orderBy: { createdAt: 'desc' },
+          take: 25,
+          include: {
+            product: { select: { name: true } },
+            sale: { select: { invoiceNumber: true, soldAt: true } },
+            batteryUnit: {
+              select: {
+                serialNumber: true,
+                barcode: true,
+                barcodePhotoUrl: true,
+              },
+            },
+          },
+        },
+      },
     });
     res.json({ success: true, data: customers });
   }),
@@ -556,7 +652,15 @@ operationsRouter.get(
         items: {
           include: {
             product: { include: { company: true } },
-            units: { select: { id: true, serialNumber: true, qrCodeId: true } },
+            units: {
+              select: {
+                id: true,
+                serialNumber: true,
+                barcode: true,
+                barcodePhotoUrl: true,
+                qrCodeId: true,
+              },
+            },
           },
         },
         warranties: true,
@@ -577,8 +681,30 @@ operationsRouter.post(
     const inlineCustomer =
       req.body?.customer && typeof req.body.customer === 'object' ? req.body.customer : null;
     const serialNumbers: string[] = Array.isArray(req.body?.serialNumbers)
-      ? req.body.serialNumbers.map((s: unknown) => String(s).trim().toUpperCase()).filter(Boolean)
+      ? req.body.serialNumbers.map((s: unknown) => String(s).trim()).filter(Boolean)
       : [];
+    const rawUnitBarcodes =
+      req.body?.unitBarcodes && typeof req.body.unitBarcodes === 'object'
+        ? (req.body.unitBarcodes as Record<string, unknown>)
+        : {};
+    const unitBarcodesMap = new Map<string, string>();
+    for (const [key, val] of Object.entries(rawUnitBarcodes)) {
+      const cleanBarcode = String(val ?? '').trim();
+      if (cleanBarcode) {
+        unitBarcodesMap.set(key.trim().toUpperCase(), cleanBarcode);
+      }
+    }
+    const rawUnitPhotos =
+      req.body?.unitBarcodePhotos && typeof req.body.unitBarcodePhotos === 'object'
+        ? (req.body.unitBarcodePhotos as Record<string, unknown>)
+        : {};
+    const unitBarcodePhotosMap = new Map<string, string>();
+    for (const [key, val] of Object.entries(rawUnitPhotos)) {
+      const photo = typeof val === 'string' ? val.trim() : '';
+      if (photo && photo.length <= 2_500_000) {
+        unitBarcodePhotosMap.set(key.trim().toUpperCase(), photo);
+      }
+    }
     const discount = Math.max(0, Number(req.body?.discount ?? 0));
     const taxPercent =
       req.body?.taxPercent !== undefined && String(req.body.taxPercent).trim() !== ''
@@ -587,7 +713,7 @@ operationsRouter.post(
     const taxAmountInput = Math.max(0, Number(req.body?.taxAmount ?? 0));
     const paidAmountInput = req.body?.paidAmount !== undefined ? Number(req.body.paidAmount) : undefined;
     const rawSaleMethod = String(req.body?.paymentMethod ?? 'CASH').toUpperCase();
-    const paymentMethod: PaymentMethod = ['CASH', 'UPI', 'CARD', 'BANK_TRANSFER'].includes(
+    const paymentMethod: PaymentMethod = ['CASH', 'UPI', 'CARD', 'BANK_TRANSFER', 'CREDIT'].includes(
       rawSaleMethod,
     )
       ? (rawSaleMethod as PaymentMethod)
@@ -596,6 +722,11 @@ operationsRouter.post(
       ? String(req.body.paymentReference).trim()
       : null;
     const soldAtInput = req.body?.soldAt ? new Date(String(req.body.soldAt)) : new Date();
+    const rawDueDate = req.body?.dueDate ? String(req.body.dueDate).trim() : '';
+    const dueDateParsed = rawDueDate ? new Date(rawDueDate) : null;
+    if (dueDateParsed && Number.isNaN(dueDateParsed.getTime())) {
+      throw new HttpError(400, 'Invalid credit reminder due date');
+    }
     const notes = req.body?.notes ? String(req.body.notes).trim() : null;
     const ownerWarrantyMonths =
       user.role === USER_ROLES.ADMIN &&
@@ -674,12 +805,18 @@ operationsRouter.post(
       const customerId = customer.id;
 
       const units = await tx.batteryUnit.findMany({
-        where: { serialNumber: { in: serialNumbers } },
+        where: {
+          OR: [
+            { serialNumber: { in: serialNumbers, mode: 'insensitive' } },
+            { barcode: { in: serialNumbers, mode: 'insensitive' } },
+            { qrCodeId: { in: serialNumbers, mode: 'insensitive' } },
+          ],
+        },
         include: { product: true },
       });
 
       if (units.length !== serialNumbers.length) {
-        throw new HttpError(404, 'One or more battery serial numbers were not found');
+        throw new HttpError(404, 'One or more battery serial numbers or barcodes were not found');
       }
 
       for (const unit of units) {
@@ -733,13 +870,20 @@ operationsRouter.post(
           ? Number(((taxableValue * taxPercent) / 100).toFixed(2))
           : taxAmountInput;
       const totalAmount = Number((taxableValue + taxAmount).toFixed(2));
+      const defaultPaid = paymentMethod === 'CREDIT' ? 0 : totalAmount;
       const paidAmount =
-        paidAmountInput !== undefined ? Math.min(totalAmount, Math.max(0, paidAmountInput)) : totalAmount;
+        paidAmountInput !== undefined
+          ? Math.min(totalAmount, Math.max(0, paidAmountInput))
+          : defaultPaid;
       const paymentStatus =
         paidAmount >= totalAmount ? 'PAID' : paidAmount > 0 ? 'PARTIAL' : 'UNPAID';
 
       const invoiceNumber = generateDocNumber('INV');
       const soldAt = soldAtInput;
+      const effectiveDueDate =
+        paidAmount < totalAmount
+          ? dueDateParsed ?? new Date(soldAt.getTime() + 15 * 24 * 60 * 60 * 1000)
+          : null;
 
       const sale = await tx.sale.create({
         data: {
@@ -766,6 +910,7 @@ operationsRouter.post(
           invoiceNumber,
           saleId: sale.id,
           issuedAt: soldAt,
+          dueDate: effectiveDueDate,
           notes,
         },
       });
@@ -787,6 +932,30 @@ operationsRouter.post(
 
         for (const unit of groupUnits) {
           const durationMonths = ownerWarrantyMonths ?? unit.warrantyMonths ?? product.warrantyMonths;
+          const scannedBarcode =
+            unitBarcodesMap.get(unit.serialNumber.toUpperCase()) ??
+            (unit.barcode ? unitBarcodesMap.get(unit.barcode.toUpperCase()) : undefined);
+          const finalBarcode = scannedBarcode ?? unit.barcode ?? unit.serialNumber;
+          const scannedPhoto =
+            unitBarcodePhotosMap.get(unit.serialNumber.toUpperCase()) ??
+            (unit.barcode ? unitBarcodePhotosMap.get(unit.barcode.toUpperCase()) : undefined);
+          const finalBarcodePhoto = scannedPhoto ?? unit.barcodePhotoUrl ?? null;
+
+          if (scannedBarcode && scannedBarcode !== unit.barcode) {
+            const conflictingUnit = await tx.batteryUnit.findFirst({
+              where: {
+                barcode: { equals: scannedBarcode, mode: 'insensitive' },
+                id: { not: unit.id },
+              },
+              select: { serialNumber: true },
+            });
+            if (conflictingUnit) {
+              throw new HttpError(
+                409,
+                `Barcode "${scannedBarcode}" is already registered to battery ${conflictingUnit.serialNumber}`,
+              );
+            }
+          }
 
           await tx.batteryUnit.update({
             where: { id: unit.id },
@@ -795,6 +964,8 @@ operationsRouter.post(
               locationType: 'CUSTOMER',
               saleItemId: saleItem.id,
               warrantyMonths: durationMonths,
+              barcode: finalBarcode,
+              barcodePhotoUrl: finalBarcodePhoto,
               soldAt,
             },
           });
@@ -856,7 +1027,15 @@ operationsRouter.post(
       });
     });
 
-    res.status(201).json({ success: true, data: createdSale });
+    const unitBarcodes = createdSale ? await buildInvoiceUnitBarcodes(createdSale) : [];
+    const billPublicUrl = createdSale
+      ? `${buildRequestOrigin(req)}/invoice/${encodeURIComponent(createdSale.invoiceNumber)}`
+      : null;
+
+    res.status(201).json({
+      success: true,
+      data: createdSale ? { ...createdSale, billPublicUrl, unitBarcodes } : createdSale,
+    });
   }),
 );
 
@@ -897,7 +1076,30 @@ operationsRouter.get(
   asyncHandler(async (req: AuthenticatedRequest, res) => {
     const key = String(req.params.id).trim();
     const invoice = await prisma.invoice.findFirst({
-      where: { OR: [{ id: key }, { invoiceNumber: key }, { saleId: key }] },
+      where: {
+        OR: [
+          { id: key },
+          { invoiceNumber: { equals: key, mode: 'insensitive' } },
+          { saleId: key },
+          {
+            sale: {
+              items: {
+                some: {
+                  units: {
+                    some: {
+                      OR: [
+                        { barcode: { equals: key, mode: 'insensitive' } },
+                        { serialNumber: { equals: key, mode: 'insensitive' } },
+                        { qrCodeId: { equals: key, mode: 'insensitive' } },
+                      ],
+                    },
+                  },
+                },
+              },
+            },
+          },
+        ],
+      },
       include: {
         sale: {
           include: {
@@ -923,7 +1125,175 @@ operationsRouter.get(
       throw new HttpError(403, 'Access denied to this invoice');
     }
 
-    res.json({ success: true, data: invoice });
+    const unitBarcodes = await buildInvoiceUnitBarcodes(invoice.sale);
+    const billPublicUrl = `${buildRequestOrigin(req)}/invoice/${encodeURIComponent(invoice.invoiceNumber)}`;
+
+    res.json({
+      success: true,
+      data: {
+        ...invoice,
+        billPublicUrl,
+        unitBarcodes,
+      },
+    });
+  }),
+);
+
+operationsRouter.get(
+  '/invoices/:id/barcodes',
+  authenticateToken,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const key = String(req.params.id).trim();
+    const invoice = await prisma.invoice.findFirst({
+      where: {
+        OR: [
+          { id: key },
+          { invoiceNumber: { equals: key, mode: 'insensitive' } },
+          { saleId: key },
+        ],
+      },
+      include: {
+        sale: {
+          include: {
+            customer: true,
+            items: { include: { product: true, units: true } },
+            warranties: true,
+          },
+        },
+      },
+    });
+
+    if (!invoice) {
+      throw new HttpError(404, 'Invoice not found');
+    }
+    if (
+      req.user!.role === USER_ROLES.DEALER &&
+      req.user!.dealerId &&
+      invoice.sale.dealerId !== req.user!.dealerId
+    ) {
+      throw new HttpError(403, 'Access denied to this invoice');
+    }
+
+    const unitBarcodes = await buildInvoiceUnitBarcodes(invoice.sale);
+    const billPublicUrl = `${buildRequestOrigin(req)}/invoice/${encodeURIComponent(invoice.invoiceNumber)}`;
+    res.json({
+      success: true,
+      data: {
+        invoiceNumber: invoice.invoiceNumber,
+        issuedAt: invoice.issuedAt,
+        billPublicUrl,
+        unitBarcodes,
+        customer: invoice.sale.customer,
+        totalAmount: invoice.sale.totalAmount,
+        paidAmount: invoice.sale.paidAmount,
+        paymentStatus: invoice.sale.paymentStatus,
+        paymentMethod: invoice.sale.paymentMethod,
+      },
+    });
+  }),
+);
+
+// Credit Reminders (Unpaid / Partial Customer Bills) & Due Date Snooze
+operationsRouter.get(
+  '/credit-reminders',
+  authenticateToken,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const dealerFilter =
+      req.user!.role === USER_ROLES.DEALER && req.user!.dealerId
+        ? { dealerId: req.user!.dealerId }
+        : {};
+
+    const creditInvoices = await prisma.invoice.findMany({
+      where: {
+        sale: {
+          paymentStatus: { in: ['PARTIAL', 'UNPAID'] },
+          ...dealerFilter,
+        },
+      },
+      orderBy: [{ dueDate: 'asc' }, { issuedAt: 'asc' }],
+      take: 100,
+      include: {
+        sale: {
+          include: {
+            customer: { select: { id: true, fullName: true, phone: true } },
+          },
+        },
+      },
+    });
+
+    const nowMs = Date.now();
+    const reminders = creditInvoices
+      .map((inv) => {
+        const balanceDue = Math.max(
+          0,
+          Number((Number(inv.sale.totalAmount) - Number(inv.sale.paidAmount)).toFixed(2)),
+        );
+        const dueAt = inv.dueDate ?? inv.issuedAt;
+        const diffDays = Math.ceil((dueAt.getTime() - nowMs) / (1000 * 60 * 60 * 24));
+        const reminderStatus =
+          diffDays <= 0 ? 'OVERDUE' : diffDays <= 3 ? 'DUE_SOON' : 'OPEN';
+        return {
+          invoiceId: inv.id,
+          invoiceNumber: inv.invoiceNumber,
+          saleId: inv.saleId,
+          soldAt: inv.sale.soldAt.toISOString(),
+          dueDate: inv.dueDate ? inv.dueDate.toISOString() : null,
+          totalAmount: Number(inv.sale.totalAmount),
+          paidAmount: Number(inv.sale.paidAmount),
+          balanceDue,
+          paymentStatus: inv.sale.paymentStatus,
+          customer: inv.sale.customer,
+          reminderStatus,
+          daysLeft: diffDays,
+        };
+      })
+      .filter((r) => r.balanceDue > 0.01);
+
+    res.json({ success: true, data: reminders });
+  }),
+);
+
+operationsRouter.patch(
+  '/invoices/:id/due-date',
+  authenticateToken,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const key = String(req.params.id).trim();
+    const rawDue = req.body?.dueDate ? String(req.body.dueDate).trim() : '';
+    const snoozeDays = req.body?.snoozeDays !== undefined ? Number(req.body.snoozeDays) : 0;
+
+    const invoice = await prisma.invoice.findFirst({
+      where: { OR: [{ id: key }, { invoiceNumber: { equals: key, mode: 'insensitive' } }, { saleId: key }] },
+      include: { sale: true },
+    });
+    if (!invoice) {
+      throw new HttpError(404, 'Invoice not found');
+    }
+    if (
+      req.user!.role === USER_ROLES.DEALER &&
+      req.user!.dealerId &&
+      invoice.sale.dealerId !== req.user!.dealerId
+    ) {
+      throw new HttpError(403, 'Access denied to this invoice');
+    }
+
+    let nextDueDate: Date;
+    if (snoozeDays > 0) {
+      const base = invoice.dueDate && invoice.dueDate.getTime() > Date.now() ? invoice.dueDate : new Date();
+      nextDueDate = new Date(base.getTime() + snoozeDays * 24 * 60 * 60 * 1000);
+    } else if (rawDue) {
+      nextDueDate = new Date(rawDue);
+      if (Number.isNaN(nextDueDate.getTime())) {
+        throw new HttpError(400, 'Invalid due date');
+      }
+    } else {
+      throw new HttpError(400, 'Provide dueDate or positive snoozeDays');
+    }
+
+    const updated = await prisma.invoice.update({
+      where: { id: invoice.id },
+      data: { dueDate: nextDueDate },
+    });
+    res.json({ success: true, data: updated });
   }),
 );
 
@@ -966,7 +1336,7 @@ operationsRouter.post(
     const direction = String(req.body?.direction ?? '') as PaymentDirection;
     const amount = Number(req.body?.amount);
     const rawMethod = String(req.body?.method ?? 'CASH').toUpperCase();
-    const method: PaymentMethod = ['CASH', 'UPI', 'CARD', 'BANK_TRANSFER'].includes(rawMethod)
+    const method: PaymentMethod = ['CASH', 'UPI', 'CARD', 'BANK_TRANSFER', 'CREDIT'].includes(rawMethod)
       ? (rawMethod as PaymentMethod)
       : 'CASH';
     const referenceNo = req.body?.referenceNo ? String(req.body.referenceNo).trim() : null;
@@ -1084,6 +1454,8 @@ operationsRouter.get(
   asyncHandler(async (_req, res) => {
     const [
       salesByChannel,
+      salesAgg,
+      purchasesAgg,
       products,
       dealers,
       warrantyStats,
@@ -1095,6 +1467,8 @@ operationsRouter.get(
         _sum: { totalAmount: true, paidAmount: true },
         _count: true,
       }),
+      prisma.sale.aggregate({ _sum: { totalAmount: true }, _count: true }),
+      prisma.purchase.aggregate({ _sum: { totalAmount: true }, _count: true }),
       prisma.batteryProduct.findMany({
         include: { company: true },
       }),
@@ -1125,9 +1499,19 @@ operationsRouter.get(
       0,
     );
 
+    const grossSales = Number(salesAgg._sum.totalAmount ?? 0);
+    const totalPurchases = Number(purchasesAgg._sum.totalAmount ?? 0);
+
     res.json({
       success: true,
       data: {
+        revenueSummary: {
+          grossSales,
+          totalPurchases,
+          netRevenue: Number((grossSales - totalPurchases).toFixed(2)),
+          salesCount: salesAgg._count,
+          purchaseCount: purchasesAgg._count,
+        },
         salesByChannel: salesByChannel.map((row) => ({
           channel: row.saleChannel,
           count: row._count,

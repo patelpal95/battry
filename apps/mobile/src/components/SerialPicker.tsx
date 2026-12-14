@@ -8,6 +8,7 @@ import { ErpColors } from '@/theme/colors';
 export interface PickableUnit {
   id: string;
   serialNumber: string;
+  barcode?: string | null;
   qrCodeId: string;
   status: string;
   warrantyMonths?: number | null;
@@ -23,6 +24,7 @@ export interface PickableUnit {
 interface SerialPickerProps {
   units: PickableUnit[];
   selectedSerials: string[];
+  unitBarcodes?: Record<string, string>;
   onToggleSerial: (serial: string) => void;
   onScanPress: () => void;
   priceMode: 'retail' | 'wholesale';
@@ -32,6 +34,7 @@ interface SerialPickerProps {
 export function SerialPicker({
   units,
   selectedSerials,
+  unitBarcodes,
   onToggleSerial,
   onScanPress,
   priceMode,
@@ -44,8 +47,8 @@ export function SerialPicker({
           Select Batteries ({selectedSerials.length} selected)
         </Text>
         <ErpButton
-          title="Scan QR"
-          icon="qr-code-outline"
+          title="Scan Barcode"
+          icon="barcode-outline"
           variant="secondary"
           style={styles.scanBtn}
           onPress={onScanPress}
@@ -61,6 +64,7 @@ export function SerialPicker({
         <View style={styles.grid}>
           {units.map((unit) => {
             const active = selectedSerials.includes(unit.serialNumber);
+            const assignedBarcode = unitBarcodes?.[unit.serialNumber] || unit.barcode;
             const unitPrice =
               priceMode === 'retail'
                 ? unit.product.retailPrice
@@ -88,6 +92,17 @@ export function SerialPicker({
                 <Text style={[styles.price, active && styles.textLight]}>
                   {formatCurrency(unitPrice)} • {unit.warrantyMonths ?? unit.product.warrantyMonths} Months
                 </Text>
+                {assignedBarcode ? (
+                  <Text
+                    style={[
+                      styles.barcodeTag,
+                      active && { color: '#DBEAFE' },
+                    ]}
+                    numberOfLines={1}
+                  >
+                    Barcode: {assignedBarcode}
+                  </Text>
+                ) : null}
               </Pressable>
             );
           })}
@@ -170,6 +185,11 @@ const styles = StyleSheet.create({
   },
   price: {
     fontSize: 12,
+    fontWeight: '700',
+    color: ErpColors.primaryDark,
+  },
+  barcodeTag: {
+    fontSize: 11,
     fontWeight: '700',
     color: ErpColors.primaryDark,
   },

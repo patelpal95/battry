@@ -1,5 +1,5 @@
 import { USER_ROLES } from '@batterypro/shared';
-import { router } from 'expo-router';
+import { router, useFocusEffect } from 'expo-router';
 import { useCallback, useEffect, useState } from 'react';
 import { Linking, StyleSheet, Text, View } from 'react-native';
 
@@ -14,6 +14,13 @@ import { API_BASE_URL, apiRequest } from '@/services/api';
 import { ErpColors } from '@/theme/colors';
 
 interface ReportsPayload {
+  revenueSummary?: {
+    grossSales: number;
+    totalPurchases: number;
+    netRevenue: number;
+    salesCount: number;
+    purchaseCount: number;
+  };
   salesByChannel: Array<{ channel: string; count: number; totalAmount: number }>;
   stockValuation: { shopCostValue: number; shopRetailValue: number; totalShopUnits: number };
   dealerSummary: Array<{ id: string; name: string; code: string; outstandingBalance: number; stockUnits: number }>;
@@ -49,7 +56,13 @@ export default function ReportsAndAdminScreen() {
   const [newName, setNewName] = useState('');
   const [newEmail, setNewEmail] = useState('');
   const [newPass, setNewPass] = useState('');
+  const [newAdminPin, setNewAdminPin] = useState('');
   const [newRole, setNewRole] = useState<'STAFF' | 'ADMIN'>('STAFF');
+
+  const [curPass, setCurPass] = useState('');
+  const [curPin, setCurPin] = useState('');
+  const [nextAdminPass, setNextAdminPass] = useState('');
+  const [nextAdminPin, setNextAdminPin] = useState('');
 
   const [supName, setSupName] = useState('');
   const [supCode, setSupCode] = useState('');
@@ -80,21 +93,57 @@ export default function ReportsAndAdminScreen() {
     void loadData();
   }, [loadData]);
 
+  useFocusEffect(
+    useCallback(() => {
+      void loadData();
+    }, [loadData]),
+  );
+
   async function handleCreateUser() {
     if (!token) return;
     try {
       await apiRequest('/api/auth/users', {
         method: 'POST',
         token,
-        body: { fullName: newName, email: newEmail, password: newPass, role: newRole },
+        body: {
+          fullName: newName,
+          email: newEmail,
+          password: newPass,
+          role: newRole,
+          adminPin: newRole === 'ADMIN' ? newAdminPin : undefined,
+        },
       });
       setNewName('');
       setNewEmail('');
       setNewPass('');
+      setNewAdminPin('');
       setMsg(`Created ${newRole} user account.`);
       await loadData();
     } catch (err) {
       setMsg(err instanceof Error ? err.message : 'Failed to create user');
+    }
+  }
+
+  async function handleUpdateAdminSecurity() {
+    if (!token) return;
+    try {
+      await apiRequest('/api/auth/admin-security', {
+        method: 'PATCH',
+        token,
+        body: {
+          currentPassword: curPass,
+          currentPin: curPin,
+          newPassword: nextAdminPass || undefined,
+          newPin: nextAdminPin || undefined,
+        },
+      });
+      setCurPass('');
+      setCurPin('');
+      setNextAdminPass('');
+      setNextAdminPin('');
+      setMsg('Admin password & security PIN updated successfully.');
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Failed to update Admin security');
     }
   }
 
@@ -153,7 +202,18 @@ export default function ReportsAndAdminScreen() {
       ) : null}
 
       {!isDealer && reports ? (
-        <ErpCard title="Reports & Analytics" subtitle="Live shop valuation & channel revenue" icon="bar-chart-outline">
+        <ErpCard title="Reports & Analytics" subtitle="Live shop valuation & net revenue (Sales − Purchases)" icon="bar-chart-outline">
+          {reports.revenueSummary ? (
+            <View style={styles.kpiGrid}>
+              <KpiTile
+                label="Total Revenue (Net)"
+                value={formatCurrency(reports.revenueSummary.netRevenue)}
+                hint={`Sales ${formatCurrency(reports.revenueSummary.grossSales)} - Purchases ${formatCurrency(reports.revenueSummary.totalPurchases)}`}
+                icon="cash-outline"
+                tone={reports.revenueSummary.netRevenue >= 0 ? 'emerald' : 'rose'}
+              />
+            </View>
+          ) : null}
           <View style={styles.kpiGrid}>
             <KpiTile
               label="Shop Cost Value"
@@ -206,6 +266,46 @@ export default function ReportsAndAdminScreen() {
       ) : null}
 
       {isAdmin ? (
+        <ErpCard
+          title="Admin Security Settings"
+          subtitle="Change your Admin password or 4-8 digit secret Security PIN"
+          icon="shield-checkmark-outline"
+        >
+          <ErpInput
+            label="Current Admin Password"
+            value={curPass}
+            onChangeText={setCurPass}
+            secureTextEntry
+          />
+          <ErpInput
+            label="Current Admin Security PIN"
+            value={curPin}
+            onChangeText={(v) => setCurPin(v.replace(/[^0-9]/g, ''))}
+            secureTextEntry
+            keyboardType="numeric"
+          />
+          <ErpInput
+            label="New Admin Password (min 8 chars, optional)"
+            value={nextAdminPass}
+            onChangeText={setNextAdminPass}
+            secureTextEntry
+          />
+          <ErpInput
+            label="New Admin Security PIN (4-8 digits, optional)"
+            value={nextAdminPin}
+            onChangeText={(v) => setNextAdminPin(v.replace(/[^0-9]/g, ''))}
+            secureTextEntry
+            keyboardType="numeric"
+          />
+          <ErpButton
+            title="Update Admin Password & PIN"
+            icon="lock-closed-outline"
+            onPress={() => void handleUpdateAdminSecurity()}
+          />
+        </ErpCard>
+      ) : null}
+
+      {isAdmin ? (
         <ErpCard title={`Staff & Admin Accounts (${users.length})`} icon="people-outline">
           <SegmentedBar
             value={newRole}
@@ -218,6 +318,15 @@ export default function ReportsAndAdminScreen() {
           <ErpInput label="Full Name" value={newName} onChangeText={setNewName} />
           <ErpInput label="Email" value={newEmail} onChangeText={setNewEmail} autoCapitalize="none" />
           <ErpInput label="Password (min 6 chars)" value={newPass} onChangeText={setNewPass} secureTextEntry />
+          {newRole === 'ADMIN' ? (
+            <ErpInput
+              label="Admin Security PIN (4-8 digits)"
+              value={newAdminPin}
+              onChangeText={(v) => setNewAdminPin(v.replace(/[^0-9]/g, ''))}
+              secureTextEntry
+              keyboardType="numeric"
+            />
+          ) : null}
           <ErpButton title="Create User Account" icon="person-add-outline" onPress={() => void handleCreateUser()} />
           {users.map((u) => (
             <View key={u.id} style={styles.row}>

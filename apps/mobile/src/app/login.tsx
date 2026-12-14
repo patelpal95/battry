@@ -12,14 +12,7 @@ import { useAuth } from '@/context/AuthContext';
 import { API_BASE_URL, fetchApiHealth } from '@/services/api';
 import { ErpColors } from '@/theme/colors';
 
-const DEMO_ACCOUNTS = [
-  {
-    label: 'Admin',
-    subtitle: 'Full ERP Control',
-    icon: 'shield-checkmark-outline' as const,
-    email: 'admin@batterypro.com',
-    pass: 'Admin@123',
-  },
+const STANDARD_DEMO_ACCOUNTS = [
   {
     label: 'Staff',
     subtitle: 'POS & Warranty',
@@ -37,10 +30,12 @@ const DEMO_ACCOUNTS = [
 ] as const;
 
 export default function LoginScreen() {
-  const { login, token } = useAuth();
-  const [email, setEmail] = useState('admin@batterypro.com');
-  const [password, setPassword] = useState('Admin@123');
-  const [selectedRole, setSelectedRole] = useState<'Admin' | 'Staff' | 'Dealer'>('Admin');
+  const { login, adminLogin, token } = useAuth();
+  const [portalMode, setPortalMode] = useState<'standard' | 'admin'>('standard');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [adminPin, setAdminPin] = useState('');
+  const [showSecrets, setShowSecrets] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [apiHealthy, setApiHealthy] = useState<boolean | null>(null);
@@ -57,11 +52,24 @@ export default function LoginScreen() {
       .catch(() => setApiHealthy(false));
   }, []);
 
+  function switchPortal(mode: 'standard' | 'admin') {
+    setPortalMode(mode);
+    setEmail('');
+    setPassword('');
+    setAdminPin('');
+    setShowSecrets(false);
+    setError(null);
+  }
+
   async function handleLogin() {
     setError(null);
     setSubmitting(true);
     try {
-      await login(email.trim(), password);
+      if (portalMode === 'admin') {
+        await adminLogin(email.trim(), password.trim(), adminPin.trim());
+      } else {
+        await login(email.trim(), password);
+      }
       router.replace('/(tabs)');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Login failed');
@@ -81,7 +89,7 @@ export default function LoginScreen() {
             <View style={styles.brandText}>
               <Text style={styles.heroTitle}>BatteryPro ERP</Text>
               <Text style={styles.heroSub}>
-                Wholesale & Retail Battery Shop, Dealer Stock & QR Warranty Platform
+                Wholesale &amp; Retail Battery Shop, Dealer Stock &amp; QR Warranty Platform
               </Text>
             </View>
           </View>
@@ -101,67 +109,172 @@ export default function LoginScreen() {
           </View>
         </View>
 
-        <ErpCard
-          title="Portal Sign In"
-          subtitle="Select a role or enter your credentials"
-          icon="lock-closed-outline"
-        >
-          <View style={styles.roleGrid}>
-            {DEMO_ACCOUNTS.map((acc) => {
-              const active = selectedRole === acc.label;
-              return (
-                <Pressable
-                  key={acc.label}
-                  onPress={() => {
-                    setSelectedRole(acc.label);
-                    setEmail(acc.email);
-                    setPassword(acc.pass);
-                    setError(null);
-                  }}
-                  style={[styles.roleTile, active && styles.roleTileActive]}
-                >
-                  <Ionicons
-                    name={acc.icon}
-                    size={20}
-                    color={active ? '#FFFFFF' : ErpColors.primary}
-                  />
-                  <Text style={[styles.roleTitle, active && styles.textWhite]}>
-                    {acc.label}
-                  </Text>
-                  <Text style={[styles.roleSub, active && styles.textIce]}>
-                    {acc.subtitle}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
+        <View style={styles.modeSwitch}>
+          <Pressable
+            onPress={() => switchPortal('standard')}
+            style={[styles.modeBtn, portalMode === 'standard' && styles.modeBtnActive]}
+          >
+            <Ionicons
+              name="people-outline"
+              size={16}
+              color={portalMode === 'standard' ? '#FFFFFF' : ErpColors.textSecondary}
+            />
+            <Text style={[styles.modeText, portalMode === 'standard' && styles.textWhite]}>
+              Staff &amp; Dealer Login
+            </Text>
+          </Pressable>
+          <Pressable
+            onPress={() => switchPortal('admin')}
+            style={[styles.modeBtn, portalMode === 'admin' && styles.modeBtnAdmin]}
+          >
+            <Ionicons
+              name="shield-checkmark-outline"
+              size={16}
+              color={portalMode === 'admin' ? '#FFFFFF' : ErpColors.primaryDark}
+            />
+            <Text
+              style={[
+                styles.modeText,
+                { color: portalMode === 'admin' ? '#FFFFFF' : ErpColors.primaryDark },
+              ]}
+            >
+              Owner / Admin (PIN)
+            </Text>
+          </Pressable>
+        </View>
 
-          <ErpInput
-            label="Email Address"
-            value={email}
-            onChangeText={setEmail}
-            autoCapitalize="none"
-            keyboardType="email-address"
-            placeholder="admin@batterypro.com"
-          />
+        {portalMode === 'standard' ? (
+          <ErpCard
+            title="Staff & Dealer Sign In"
+            subtitle="Admin access is blocked here — use Owner / Admin (PIN) tab"
+            icon="person-circle-outline"
+          >
+            <View style={styles.roleGrid}>
+              {STANDARD_DEMO_ACCOUNTS.map((acc) => {
+                const active = email === acc.email;
+                return (
+                  <Pressable
+                    key={acc.label}
+                    onPress={() => {
+                      setEmail(acc.email);
+                      setPassword(acc.pass);
+                      setError(null);
+                    }}
+                    style={[styles.roleTile, active && styles.roleTileActive]}
+                  >
+                    <Ionicons
+                      name={acc.icon}
+                      size={20}
+                      color={active ? '#FFFFFF' : ErpColors.primary}
+                    />
+                    <Text style={[styles.roleTitle, active && styles.textWhite]}>
+                      Fill {acc.label} Demo
+                    </Text>
+                    <Text style={[styles.roleSub, active && styles.textIce]}>
+                      {acc.subtitle}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
 
-          <ErpInput
-            label="Password"
-            value={password}
-            onChangeText={setPassword}
-            secureTextEntry
-            placeholder="Enter password"
-          />
+            <ErpInput
+              label="Staff / Dealer Email"
+              value={email}
+              onChangeText={setEmail}
+              autoCapitalize="none"
+              keyboardType="email-address"
+              placeholder="staff@batterypro.com"
+            />
 
-          {error ? <Text style={styles.errorBox}>{error}</Text> : null}
+            <ErpInput
+              label="Password"
+              value={password}
+              onChangeText={setPassword}
+              secureTextEntry={!showSecrets}
+              placeholder="Enter your password"
+            />
 
-          <ErpButton
-            title={`Sign In as ${selectedRole}`}
-            icon="log-in-outline"
-            onPress={() => void handleLogin()}
-            loading={submitting}
-          />
-        </ErpCard>
+            <Pressable onPress={() => setShowSecrets((v) => !v)} style={styles.toggleRow}>
+              <Ionicons
+                name={showSecrets ? 'eye-off-outline' : 'eye-outline'}
+                size={16}
+                color={ErpColors.primaryDark}
+              />
+              <Text style={styles.toggleText}>
+                {showSecrets ? 'Hide Password' : 'Show Password'}
+              </Text>
+            </Pressable>
+
+            {error ? <Text style={styles.errorBox}>{error}</Text> : null}
+
+            <ErpButton
+              title="Sign In"
+              icon="log-in-outline"
+              onPress={() => void handleLogin()}
+              loading={submitting}
+            />
+          </ErpCard>
+        ) : (
+          <ErpCard
+            title="Secure Owner / Admin Portal"
+            subtitle="Enter Admin Email, Admin Password, and Secret Security PIN"
+            icon="lock-closed-outline"
+          >
+            <View style={styles.securityNotice}>
+              <Ionicons name="shield-checkmark" size={18} color={ErpColors.primaryDark} />
+              <Text style={styles.securityText}>
+                Protected by 2-Step Verification (Email + Password + Secret Admin PIN). Staff and Dealers cannot access this portal.
+              </Text>
+            </View>
+
+            <ErpInput
+              label="Admin Email"
+              value={email}
+              onChangeText={setEmail}
+              autoCapitalize="none"
+              keyboardType="email-address"
+              placeholder="Enter admin email"
+            />
+
+            <ErpInput
+              label="Admin Password"
+              value={password}
+              onChangeText={setPassword}
+              secureTextEntry={!showSecrets}
+              placeholder="Enter admin password"
+            />
+
+            <ErpInput
+              label="Admin Security PIN (4-8 digits)"
+              value={adminPin}
+              onChangeText={(val) => setAdminPin(val.replace(/[^0-9]/g, ''))}
+              secureTextEntry={!showSecrets}
+              keyboardType="numeric"
+              placeholder="Enter secret Admin PIN"
+            />
+
+            <Pressable onPress={() => setShowSecrets((v) => !v)} style={styles.toggleRow}>
+              <Ionicons
+                name={showSecrets ? 'eye-off-outline' : 'eye-outline'}
+                size={16}
+                color={ErpColors.primaryDark}
+              />
+              <Text style={styles.toggleText}>
+                {showSecrets ? 'Hide Password & PIN' : 'Show Password & PIN'}
+              </Text>
+            </Pressable>
+
+            {error ? <Text style={styles.errorBox}>{error}</Text> : null}
+
+            <ErpButton
+              title="Verify & Sign In as Admin"
+              icon="shield-checkmark-outline"
+              onPress={() => void handleLogin()}
+              loading={submitting}
+            />
+          </ErpCard>
+        )}
 
         <ErpCard
           title="Customer QR Warranty Verification"
@@ -241,6 +354,35 @@ const styles = StyleSheet.create({
     fontSize: 11,
     color: '#93C5FD',
   },
+  modeSwitch: {
+    flexDirection: 'row',
+    backgroundColor: '#FFFFFF',
+    borderRadius: 16,
+    padding: 5,
+    borderWidth: 1,
+    borderColor: ErpColors.border,
+    gap: 6,
+  },
+  modeBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 11,
+    borderRadius: 12,
+  },
+  modeBtnActive: {
+    backgroundColor: ErpColors.primary,
+  },
+  modeBtnAdmin: {
+    backgroundColor: ErpColors.navy,
+  },
+  modeText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: ErpColors.textSecondary,
+  },
   roleGrid: {
     flexDirection: 'row',
     gap: 8,
@@ -274,6 +416,33 @@ const styles = StyleSheet.create({
   },
   textIce: {
     color: '#DBEAFE',
+  },
+  securityNotice: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: ErpColors.primarySoft,
+    borderWidth: 1,
+    borderColor: ErpColors.primaryBorder,
+    borderRadius: 12,
+    padding: 11,
+  },
+  securityText: {
+    flex: 1,
+    fontSize: 12,
+    fontWeight: '600',
+    color: ErpColors.primaryDark,
+  },
+  toggleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    alignSelf: 'flex-end',
+  },
+  toggleText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: ErpColors.primaryDark,
   },
   errorBox: {
     backgroundColor: ErpColors.dangerBg,

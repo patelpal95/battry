@@ -80,18 +80,47 @@ async function ensureExpiredWarrantyDemo() {
   });
 }
 
+async function ensureAdminSecurityConfigured() {
+  const adminUsers = await prisma.user.findMany({ where: { role: UserRole.ADMIN } });
+  const defaultAdminPass = process.env.ADMIN_SEED_PASSWORD || 'BproAdmin#2026!';
+  const defaultAdminPin = process.env.ADMIN_SEED_PIN || '958420';
+  const [passHash, pinHash] = await Promise.all([
+    bcrypt.hash(defaultAdminPass, 10),
+    bcrypt.hash(defaultAdminPin, 10),
+  ]);
+
+  for (const admin of adminUsers) {
+    if (!admin.adminPinHash) {
+      await prisma.user.update({
+        where: { id: admin.id },
+        data: {
+          passwordHash: passHash,
+          adminPinHash: pinHash,
+          failedLoginAttempts: 0,
+          lockedUntil: null,
+        },
+      });
+    }
+  }
+}
+
 async function main() {
   const existingUsers = await prisma.user.count();
   if (existingUsers > 0) {
     await ensureExpiredWarrantyDemo();
-    console.log('Database already seeded (verified expired demo unit).');
+    await ensureAdminSecurityConfigured();
+    console.log('Database already seeded (verified expired demo & admin security).');
     return;
   }
 
   console.log('Seeding BatteryPro ERP database...');
 
-  const [adminHash, staffHash, dealerHash] = await Promise.all([
-    bcrypt.hash('Admin@123', 10),
+  const defaultAdminPass = process.env.ADMIN_SEED_PASSWORD || 'BproAdmin#2026!';
+  const defaultAdminPin = process.env.ADMIN_SEED_PIN || '958420';
+
+  const [adminHash, adminPinHash, staffHash, dealerHash] = await Promise.all([
+    bcrypt.hash(defaultAdminPass, 10),
+    bcrypt.hash(defaultAdminPin, 10),
     bcrypt.hash('Staff@123', 10),
     bcrypt.hash('Dealer@123', 10),
   ]);
@@ -126,6 +155,7 @@ async function main() {
       email: 'admin@batterypro.com',
       phone: '+91-9800000001',
       passwordHash: adminHash,
+      adminPinHash,
       role: UserRole.ADMIN,
     },
   });

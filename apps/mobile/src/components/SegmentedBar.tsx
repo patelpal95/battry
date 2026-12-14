@@ -48,6 +48,9 @@ export function SegmentedBar<T extends string>({
 
 export function formatCurrency(value: number | string | null | undefined): string {
   const num = Number(value ?? 0);
+  if (num < 0) {
+    return `-₹${Math.abs(num).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
+  }
   return `₹${num.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
 }
 

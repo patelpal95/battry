@@ -44,6 +44,7 @@ enum PaymentMethod {
   UPI
   CARD
   BANK_TRANSFER
+  CREDIT
 }
 
 enum PaymentDirection {
@@ -67,13 +68,17 @@ enum ClaimStatus {
 }
 
 model User {
-  id           String   @id @default(cuid())
-  fullName     String
-  email        String   @unique
-  phone        String?
-  passwordHash String
-  role         UserRole @default(STAFF)
-  isActive     Boolean  @default(true)
+  id                  String    @id @default(cuid())
+  fullName            String
+  email               String    @unique
+  phone               String?
+  passwordHash        String
+  adminPinHash        String?
+  failedLoginAttempts Int       @default(0)
+  lockedUntil         DateTime?
+  lastLoginAt         DateTime?
+  role                UserRole  @default(STAFF)
+  isActive            Boolean   @default(true)
   dealerId     String?
   dealer       Dealer?  @relation(fields: [dealerId], references: [id], onDelete: SetNull)
   purchases    Purchase[]
@@ -195,6 +200,8 @@ model Customer {
 model BatteryUnit {
   id                    String            @id @default(cuid())
   serialNumber          String            @unique
+  barcode               String?           @unique
+  barcodePhotoUrl       String?
   qrCodeId              String            @unique
   productId             String
   product               BatteryProduct    @relation(fields: [productId], references: [id], onDelete: Restrict)

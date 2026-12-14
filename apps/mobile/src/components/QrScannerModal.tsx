@@ -1,15 +1,31 @@
 import { Ionicons } from '@expo/vector-icons';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import jsQR from 'jsqr';
-import { useState } from 'react';
-import { Modal, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { useRef, useState } from 'react';
+import { Modal, Platform, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 
 import { ErpButton } from '@/components/ErpButton';
 import { ErpColors } from '@/theme/colors';
 
+const SUPPORTED_BARCODE_TYPES = [
+  'code128',
+  'code39',
+  'code93',
+  'ean13',
+  'ean8',
+  'upc_a',
+  'upc_e',
+  'itf14',
+  'codabar',
+  'datamatrix',
+  'pdf417',
+  'aztec',
+  'qr',
+] as const;
+
 /**
- * Extracts a BatteryPro QR ID or Serial Number from either a full public URL
- * (e.g. http://localhost:4000/warranty/BPRO-QR-EXD55-006) or a plain code string.
+ * Extracts a BatteryPro Barcode, Serial Number, or Invoice Number from either
+ * a full URL or a plain physical barcode string.
  */
 export function extractWarrantyCode(rawValue: string): string {
   const trimmed = rawValue.trim();
@@ -34,29 +50,52 @@ export function extractWarrantyCode(rawValue: string): string {
 interface QrScannerModalProps {
   visible: boolean;
   title?: string;
+  multiScan?: boolean;
+  scannedCount?: number;
+  targetCount?: number;
   onClose: () => void;
   onScanned: (code: string) => void;
 }
 
 export function QrScannerModal({
   visible,
-  title = 'Scan Battery QR Code',
+  title = 'Scan Battery Barcode',
+  multiScan = false,
+  scannedCount = 0,
+  targetCount = 0,
   onClose,
   onScanned,
 }: QrScannerModalProps) {
+  const lastScanRef = useRef<{ code: string; at: number } | null>(null);
   const [permission, requestPermission] = useCameraPermissions();
   const [cameraActive, setCameraActive] = useState(true);
+  const [manualCode, setManualCode] = useState('');
+  const [lastScannedLabel, setLastScannedLabel] = useState<string | null>(null);
   const [scanError, setScanError] = useState<string | null>(null);
 
   function handleDecoded(raw: string) {
     const code = extractWarrantyCode(raw);
     if (!code) {
-      setScanError('Scanned QR code did not contain a valid BatteryPro serial or QR ID.');
+      setScanError('Scanned barcode did not contain a valid battery barcode or serial.');
       return;
     }
+    const now = Date.now();
+    if (
+      multiScan &&
+      lastScanRef.current &&
+      lastScanRef.current.code === code.toUpperCase() &&
+      now - lastScanRef.current.at < 1200
+    ) {
+      return;
+    }
+    lastScanRef.current = { code: code.toUpperCase(), at: now };
     setScanError(null);
+    setManualCode('');
+    setLastScannedLabel(code);
     onScanned(code);
-    onClose();
+    if (!multiScan) {
+      onClose();
+    }
   }
 
   function handleWebFileUpload() {
@@ -70,13 +109,47 @@ export function QrScannerModal({
       const reader = new FileReader();
       reader.onload = () => {
         const img = new window.Image();
-        img.onload = () => {
+        img.onload = async () => {
+          const nativeDetector = (
+            window as unknown as {
+              BarcodeDetector?: new (opts?: { formats?: string[] }) => {
+                detect: (source: unknown) => Promise<Array<{ rawValue?: string }>>;
+              };
+            }
+          ).BarcodeDetector;
+
+          if (nativeDetector) {
+            try {
+              const detector = new nativeDetector({
+                formats: [
+                  'code_128',
+                  'code_39',
+                  'code_93',
+                  'ean_13',
+                  'ean_8',
+                  'upc_a',
+                  'upc_e',
+                  'itf',
+                  'codabar',
+                  'qr_code',
+                ],
+              });
+              const detected = await detector.detect(img);
+              if (detected[0]?.rawValue) {
+                handleDecoded(detected[0].rawValue);
+                return;
+              }
+            } catch {
+              // Fall through to canvas / jsQR
+            }
+          }
+
           const canvas = document.createElement('canvas');
           canvas.width = img.width;
           canvas.height = img.height;
           const ctx = canvas.getContext('2d');
           if (!ctx) {
-            setScanError('Unable to read QR image in browser.');
+            setScanError('Unable to read barcode image in browser.');
             return;
           }
           ctx.drawImage(img, 0, 0);
@@ -85,7 +158,9 @@ export function QrScannerModal({
           if (decoded?.data) {
             handleDecoded(decoded.data);
           } else {
-            setScanError('No QR code detected in the selected image. Try a clearer QR PNG.');
+            setScanError(
+              'No barcode detected in that image. Use live camera or type / scan with a USB barcode gun below.',
+            );
           }
         };
         img.src = String(reader.result);
@@ -102,11 +177,13 @@ export function QrScannerModal({
           <View style={styles.header}>
             <View style={styles.headerLeft}>
               <View style={styles.iconBox}>
-                <Ionicons name="qr-code-outline" size={20} color={ErpColors.primary} />
+                <Ionicons name="barcode-outline" size={20} color={ErpColors.primary} />
               </View>
               <View>
                 <Text style={styles.title}>{title}</Text>
-                <Text style={styles.subtitle}>Point camera at battery QR sticker</Text>
+                <Text style={styles.subtitle}>
+                  Point camera at the barcode on the battery or use a USB scanner
+                </Text>
               </View>
             </View>
             <Pressable onPress={onClose} style={styles.closeBtn}>
@@ -122,7 +199,7 @@ export function QrScannerModal({
                 <Ionicons name="camera-outline" size={36} color={ErpColors.primary} />
                 <Text style={styles.permissionTitle}>Camera Access Needed</Text>
                 <Text style={styles.infoText}>
-                  Allow camera access to scan battery QR codes live, or upload a QR image below.
+                  Allow camera access to scan battery barcodes live, or scan via USB scanner / image below.
                 </Text>
                 <ErpButton
                   title="Allow Camera"
@@ -135,10 +212,14 @@ export function QrScannerModal({
                 <CameraView
                   style={styles.camera}
                   facing="back"
-                  barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
+                  barcodeScannerSettings={{
+                    barcodeTypes: [...SUPPORTED_BARCODE_TYPES],
+                  }}
                   onBarcodeScanned={(result) => {
                     if (result?.data) {
-                      setCameraActive(false);
+                      if (!multiScan) {
+                        setCameraActive(false);
+                      }
                       handleDecoded(result.data);
                     }
                   }}
@@ -154,18 +235,53 @@ export function QrScannerModal({
             )}
           </View>
 
+          {multiScan ? (
+            <View style={styles.multiStatus}>
+              <Text style={styles.multiStatusText}>
+                Barcodes Scanned: {scannedCount}
+                {targetCount > 0 ? ` / ${targetCount}` : ''}
+                {lastScannedLabel ? ` • Last: ${lastScannedLabel}` : ''}
+              </Text>
+            </View>
+          ) : null}
+
+          <View style={styles.manualRow}>
+            <TextInput
+              style={styles.manualInput}
+              value={manualCode}
+              onChangeText={setManualCode}
+              placeholder="Scan with USB barcode gun or type barcode..."
+              placeholderTextColor={ErpColors.textMuted}
+              autoCapitalize="characters"
+              returnKeyType="done"
+              onSubmitEditing={() => {
+                if (manualCode.trim()) handleDecoded(manualCode);
+              }}
+            />
+            <ErpButton
+              title={multiScan ? 'Add' : 'Use'}
+              icon="checkmark-outline"
+              style={styles.manualBtn}
+              onPress={() => handleDecoded(manualCode)}
+            />
+          </View>
+
           {scanError ? <Text style={styles.errorBox}>{scanError}</Text> : null}
 
           <View style={styles.footer}>
             {Platform.OS === 'web' ? (
               <ErpButton
-                title="Upload QR Image (PNG/JPG)"
+                title="Upload Barcode Image (PNG/JPG)"
                 icon="image-outline"
                 variant="secondary"
                 onPress={handleWebFileUpload}
               />
             ) : null}
-            <ErpButton title="Cancel" variant="outline" onPress={onClose} />
+            <ErpButton
+              title={multiScan ? `Done (${scannedCount} Scanned)` : 'Cancel'}
+              variant={multiScan ? 'primary' : 'outline'}
+              onPress={onClose}
+            />
           </View>
         </View>
       </View>
@@ -248,12 +364,32 @@ const styles = StyleSheet.create({
   },
   reticle: {
     position: 'absolute',
-    width: 170,
-    height: 170,
-    borderRadius: 18,
+    width: 220,
+    height: 110,
+    borderRadius: 14,
     borderWidth: 3,
     borderColor: '#60A5FA',
     backgroundColor: 'rgba(29, 78, 216, 0.08)',
+  },
+  manualRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  manualInput: {
+    flex: 1,
+    borderWidth: 1,
+    borderColor: ErpColors.border,
+    backgroundColor: ErpColors.surfaceMuted,
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    fontSize: 13,
+    color: ErpColors.textPrimary,
+  },
+  manualBtn: {
+    paddingHorizontal: 14,
+    minHeight: 42,
   },
   permissionBox: {
     padding: 20,
@@ -277,6 +413,19 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     fontSize: 12,
     fontWeight: '600',
+  },
+  multiStatus: {
+    backgroundColor: ErpColors.successBg,
+    borderWidth: 1,
+    borderColor: ErpColors.successBorder,
+    borderRadius: 10,
+    padding: 10,
+  },
+  multiStatusText: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: ErpColors.successText,
+    textAlign: 'center',
   },
   footer: {
     gap: 8,

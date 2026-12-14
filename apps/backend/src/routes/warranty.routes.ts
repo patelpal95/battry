@@ -100,9 +100,8 @@ warrantyRouter.get(
       where.OR = [
         { warrantyNumber: { contains: q, mode: 'insensitive' } },
         { batteryUnit: { serialNumber: { contains: q, mode: 'insensitive' } } },
+        { batteryUnit: { barcode: { contains: q, mode: 'insensitive' } } },
         { batteryUnit: { qrCodeId: { contains: q, mode: 'insensitive' } } },
-        { customer: { fullName: { contains: q, mode: 'insensitive' } } },
-        { customer: { phone: { contains: q, mode: 'insensitive' } } },
       ];
     }
 
@@ -142,7 +141,7 @@ warrantyRouter.get(
   asyncHandler(async (req: AuthenticatedRequest, res) => {
     const q = String(req.params.query).trim();
     if (!q) {
-      throw new HttpError(400, 'Serial number, QR ID, Warranty number, or Customer phone is required');
+      throw new HttpError(400, 'Battery Barcode or Serial Number is required');
     }
 
     const now = new Date();
@@ -155,9 +154,8 @@ warrantyRouter.get(
       where: {
         OR: [
           { serialNumber: { equals: q, mode: 'insensitive' } },
+          { barcode: { equals: q, mode: 'insensitive' } },
           { qrCodeId: { equals: q, mode: 'insensitive' } },
-          { warranty: { warrantyNumber: { equals: q, mode: 'insensitive' } } },
-          { warranty: { customer: { phone: { contains: q, mode: 'insensitive' } } } },
         ],
       },
       orderBy: { soldAt: 'desc' },
@@ -166,7 +164,18 @@ warrantyRouter.get(
         warranty: {
           include: {
             customer: true,
-            sale: { include: { payments: true } },
+            sale: {
+              include: {
+                invoice: { select: { id: true } },
+                payments: { orderBy: { paidAt: 'desc' } },
+                items: {
+                  include: {
+                    product: { include: { company: true } },
+                    units: { select: { id: true, serialNumber: true, barcode: true } },
+                  },
+                },
+              },
+            },
             claims: {
               orderBy: { claimedAt: 'desc' },
               include: { replacementUnit: { select: { serialNumber: true, qrCodeId: true } } },
@@ -177,7 +186,7 @@ warrantyRouter.get(
     });
 
     if (!unit) {
-      throw new HttpError(404, `No battery or warranty record found for "${q}"`);
+      throw new HttpError(404, `No battery found for Barcode or Serial Number "${q}"`);
     }
 
     const w = unit.warranty;
@@ -187,6 +196,8 @@ warrantyRouter.get(
         data: {
           unit: {
             serialNumber: unit.serialNumber,
+            barcode: unit.barcode || unit.serialNumber,
+            barcodePhotoUrl: unit.barcodePhotoUrl ?? null,
             qrCodeId: unit.qrCodeId,
             status: unit.status,
             locationType: unit.locationType,
@@ -217,6 +228,8 @@ warrantyRouter.get(
       data: {
         unit: {
           serialNumber: unit.serialNumber,
+          barcode: unit.barcode || unit.serialNumber,
+          barcodePhotoUrl: unit.barcodePhotoUrl ?? null,
           qrCodeId: unit.qrCodeId,
           status: unit.status,
           locationType: unit.locationType,
@@ -224,14 +237,31 @@ warrantyRouter.get(
         },
         customer: w.customer,
         sale: {
+          id: w.sale.id,
+          invoiceId: w.sale.invoice?.id ?? null,
           invoiceNumber: w.sale.invoiceNumber,
+          saleChannel: w.sale.saleChannel,
           soldAt: w.sale.soldAt,
+          subtotal: Number(w.sale.subtotal),
+          discount: Number(w.sale.discount),
+          taxAmount: Number(w.sale.taxAmount),
           totalAmount: Number(w.sale.totalAmount),
           paidAmount: Number(w.sale.paidAmount),
+          balanceDue: Math.max(0, Number(w.sale.totalAmount) - Number(w.sale.paidAmount)),
           paymentStatus: w.sale.paymentStatus,
           paymentMethod: w.sale.paymentMethod,
           paymentReference: w.sale.paymentReference,
           payments: w.sale.payments,
+          totalBatteriesInBill: w.sale.items.reduce((sum, item) => sum + item.quantity, 0),
+          items: w.sale.items.map((item) => ({
+            id: item.id,
+            productName: item.product.name,
+            companyName: item.product.company.name,
+            quantity: item.quantity,
+            unitPrice: Number(item.unitPrice),
+            lineTotal: Number(item.lineTotal),
+            barcodes: item.units.map((u) => u.barcode || u.serialNumber),
+          })),
         },
         warranty: {
           warrantyNumber: w.warrantyNumber,
@@ -310,6 +340,7 @@ warrantyRouter.post(
       where: {
         OR: [
           { serialNumber: { equals: serialOrQr, mode: 'insensitive' } },
+          { barcode: { equals: serialOrQr, mode: 'insensitive' } },
           { qrCodeId: { equals: serialOrQr, mode: 'insensitive' } },
         ],
       },

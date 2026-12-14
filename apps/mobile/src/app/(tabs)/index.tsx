@@ -1,8 +1,8 @@
 import { Ionicons } from '@expo/vector-icons';
 import { USER_ROLES } from '@batterypro/shared';
-import { router } from 'expo-router';
+import { router, useFocusEffect } from 'expo-router';
 import { useCallback, useEffect, useState } from 'react';
-import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Linking, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { ErpCard } from '@/components/ErpCard';
 import { ErpScreen, KpiTile } from '@/components/ErpScreen';
@@ -32,6 +32,18 @@ interface DashboardData {
     saleChannel: string;
     customer: { fullName: string };
   }>;
+  creditReminders?: Array<{
+    invoiceId: string;
+    invoiceNumber: string;
+    saleId: string;
+    customer: { id: string; fullName: string; phone: string };
+    totalAmount: number;
+    paidAmount: number;
+    balanceDue: number;
+    dueDate: string | null;
+    reminderStatus: 'OVERDUE' | 'DUE_SOON' | 'OPEN';
+    daysLeft: number;
+  }>;
 }
 
 export default function DashboardScreen() {
@@ -57,6 +69,12 @@ export default function DashboardScreen() {
   useEffect(() => {
     void loadDashboard();
   }, [loadDashboard]);
+
+  useFocusEffect(
+    useCallback(() => {
+      void loadDashboard();
+    }, [loadDashboard]),
+  );
 
   const isDealer = user?.role === USER_ROLES.DEALER;
   const shopQty = data?.kpis.totalShopStock ?? 0;
@@ -176,9 +194,9 @@ export default function DashboardScreen() {
               <KpiTile
                 label="Total Revenue"
                 value={formatCurrency(data.kpis.totalRevenue)}
-                hint={`${data.kpis.totalSalesCount ?? 0} retail invoices`}
+                hint={`Sales ${formatCurrency(data.kpis.grossSales ?? 0)} - Purchases ${formatCurrency(data.kpis.totalPurchases ?? 0)}`}
                 icon="cash-outline"
-                tone="emerald"
+                tone={(data.kpis.totalRevenue ?? 0) >= 0 ? 'emerald' : 'rose'}
               />
               <KpiTile
                 label="Dealer Receivables"
@@ -229,6 +247,59 @@ export default function DashboardScreen() {
               ))}
             </View>
           </ErpCard>
+
+          {data.creditReminders && data.creditReminders.length > 0 ? (
+            <ErpCard
+              title={`Customer Credit / Baki Reminders (${data.creditReminders.length})`}
+              subtitle={`Pending Customer Credit: ${formatCurrency(data.kpis.customerCreditDue ?? 0)}`}
+              icon="alarm-outline"
+            >
+              {data.creditReminders.map((rem) => {
+                const digits = rem.customer.phone.replace(/[^0-9]/g, '');
+                const waPhone = digits.length === 10 ? `91${digits}` : digits;
+                const waText = `Hello ${rem.customer.fullName}, payment reminder for Bill ${rem.invoiceNumber}. Credit Balance Due: ₹${rem.balanceDue.toFixed(2)}${rem.dueDate ? ` (Due: ${formatDate(rem.dueDate)})` : ''}.`;
+                return (
+                  <View key={rem.invoiceId} style={styles.listRow}>
+                    <View style={{ flex: 1, gap: 2 }}>
+                      <Text style={styles.rowTitle}>
+                        {rem.customer.fullName} ({rem.invoiceNumber})
+                      </Text>
+                      <Text style={styles.rowSub}>
+                        {rem.customer.phone}
+                        {rem.dueDate ? ` • Due ${formatDate(rem.dueDate)}` : ''}
+                      </Text>
+                    </View>
+                    <View style={{ alignItems: 'flex-end', gap: 4 }}>
+                      <Text style={[styles.amount, { color: ErpColors.dangerText }]}>
+                        {formatCurrency(rem.balanceDue)}
+                      </Text>
+                      <View style={{ flexDirection: 'row', gap: 6, alignItems: 'center' }}>
+                        <StatusPill
+                          label={
+                            rem.reminderStatus === 'OVERDUE'
+                              ? 'OVERDUE'
+                              : rem.reminderStatus === 'DUE_SOON'
+                                ? 'DUE SOON'
+                                : 'CREDIT'
+                          }
+                          tone={rem.reminderStatus === 'OVERDUE' ? 'danger' : 'warning'}
+                        />
+                        <Pressable
+                          onPress={() =>
+                            void Linking.openURL(
+                              `https://wa.me/${waPhone}?text=${encodeURIComponent(waText)}`,
+                            )
+                          }
+                        >
+                          <Ionicons name="logo-whatsapp" size={18} color={ErpColors.successText} />
+                        </Pressable>
+                      </View>
+                    </View>
+                  </View>
+                );
+              })}
+            </ErpCard>
+          ) : null}
 
           {!isDealer && data.lowStockProducts && data.lowStockProducts.length > 0 ? (
             <ErpCard
