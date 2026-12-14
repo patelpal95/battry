@@ -12,6 +12,28 @@ dashboardRouter.get(
   asyncHandler(async (req: AuthenticatedRequest, res) => {
     const user = req.user!;
 
+    if (user.role === USER_ROLES.DEALER && !user.dealerId) {
+      res.json({
+        success: true,
+        data: {
+          role: user.role,
+          dealer: null,
+          kpis: {
+            dealerStockQty: 0,
+            availableUnitsCount: 0,
+            recentSalesCount: 0,
+            recentSalesAmount: 0,
+            outstandingBalance: 0,
+            customerCreditDue: 0,
+          },
+          dealerStocks: [],
+          recentSales: [],
+          creditReminders: [],
+        },
+      });
+      return;
+    }
+
     if (user.role === USER_ROLES.DEALER && user.dealerId) {
       const [dealer, stockRows, sales, unitsWithDealer, dealerCreditInvoices] = await Promise.all([
         prisma.dealer.findUnique({ where: { id: user.dealerId } }),

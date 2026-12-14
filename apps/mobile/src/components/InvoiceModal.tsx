@@ -87,8 +87,8 @@ export function InvoiceModal({
   const [showBarcodes, setShowBarcodes] = useState(false);
 
   useEffect(() => {
-    setShowBarcodes(false);
-  }, [invoice?.id]);
+    setShowBarcodes((invoice?.unitBarcodes?.length ?? 0) > 0 && (invoice?.unitBarcodes?.length ?? 0) <= 3);
+  }, [invoice?.id, invoice?.unitBarcodes?.length]);
 
   if (!invoice) return null;
 
@@ -155,6 +155,11 @@ export function InvoiceModal({
                     <Text style={styles.sub}>
                       {item.product.company.name} • {formatCurrency(item.unitPrice)} each
                     </Text>
+                    {item.units.length > 0 ? (
+                      <Text style={styles.sub}>
+                        Barcodes: {item.units.map((u) => u.barcode || u.serialNumber).join(', ')}
+                      </Text>
+                    ) : null}
                   </View>
                   <Text style={styles.bold}>{formatCurrency(item.lineTotal)}</Text>
                 </View>

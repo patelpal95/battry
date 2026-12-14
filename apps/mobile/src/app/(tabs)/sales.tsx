@@ -4,6 +4,13 @@ import { useFocusEffect } from 'expo-router';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Linking, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 
+import { DealerBillModal, type DealerBillDetail } from '@/components/DealerBillModal';
+import { DealerStockOrderForm } from '@/components/DealerStockOrderForm';
+import {
+  DealerStockRequestList,
+  type ApprovedStockRequestItemInput,
+  type DealerStockRequestRow,
+} from '@/components/DealerStockRequestList';
 import { ErpButton } from '@/components/ErpButton';
 import { ErpCard } from '@/components/ErpCard';
 import { ErpInput } from '@/components/ErpInput';
@@ -18,7 +25,14 @@ import { useAuth } from '@/context/AuthContext';
 import { apiRequest } from '@/services/api';
 import { ErpColors } from '@/theme/colors';
 
-type OpsTab = 'sales' | 'customers' | 'dealers' | 'purchases' | 'payments';
+type OpsTab =
+  | 'sales'
+  | 'customer_bills'
+  | 'dealer_bills'
+  | 'customers'
+  | 'dealers'
+  | 'purchases'
+  | 'payments';
 
 interface CustomerWarrantyRecord {
   id: string;
@@ -65,7 +79,9 @@ interface Product {
   sku: string;
   warrantyMonths: number;
   purchasePrice: string | number;
+  wholesalePrice: string | number;
   shopStockQty: number;
+  company?: { name: string };
 }
 
 interface Sale {
@@ -80,6 +96,7 @@ interface Sale {
   soldAt: string;
   invoice?: { id: string; dueDate?: string | null } | null;
   customer: { id?: string; fullName: string; phone: string };
+  items?: Array<{ units: Array<{ serialNumber: string; barcode?: string | null }> }>;
   warranties: Array<{ warrantyNumber: string; endDate: string; durationMonths?: number }>;
 }
 
@@ -163,12 +180,15 @@ export default function SalesAndOpsScreen() {
   const [products, setProducts] = useState<Product[]>([]);
   const [availableUnits, setAvailableUnits] = useState<PickableUnit[]>([]);
   const [sales, setSales] = useState<Sale[]>([]);
+  const [dealerBills, setDealerBills] = useState<DealerBillDetail[]>([]);
+  const [dealerStockRequests, setDealerStockRequests] = useState<DealerStockRequestRow[]>([]);
   const [creditReminders, setCreditReminders] = useState<CreditReminderRow[]>([]);
   const [billSearch, setBillSearch] = useState('');
   const [billFilter, setBillFilter] = useState<'ALL' | 'CREDIT'>('ALL');
   const [purchases, setPurchases] = useState<Purchase[]>([]);
   const [payments, setPayments] = useState<Payment[]>([]);
   const [loading, setLoading] = useState(false);
+  const [actionRequestId, setActionRequestId] = useState<string | null>(null);
   const [scannerFor, setScannerFor] = useState<string | null>(null);
   const [msg, setMsg] = useState<{ text: string; tone: 'success' | 'error' } | null>(null);
 
@@ -196,6 +216,7 @@ export default function SalesAndOpsScreen() {
   const [saleWarrantyMonths, setSaleWarrantyMonths] = useState('');
   const [warrantyManuallyEdited, setWarrantyManuallyEdited] = useState(false);
   const [activeInvoice, setActiveInvoice] = useState<InvoiceDetail | null>(null);
+  const [activeDealerBill, setActiveDealerBill] = useState<DealerBillDetail | null>(null);
 
   // Customer Directory form
   const [custDirSearch, setCustDirSearch] = useState('');
@@ -227,7 +248,7 @@ export default function SalesAndOpsScreen() {
     setLoading(true);
     try {
       const unitStatus = isDealer ? 'WITH_DEALER' : 'IN_SHOP_STOCK';
-      const [custList, salesList, dealerList, payList, prodList, unitList, remList] = await Promise.all([
+      const [custList, salesList, dealerList, payList, prodList, unitList, remList, dBills, dReqs] = await Promise.all([
         apiRequest<Customer[]>('/api/customers', { token }),
         apiRequest<Sale[]>('/api/sales', { token }),
         apiRequest<Dealer[]>('/api/dealers', { token }),
@@ -235,10 +256,16 @@ export default function SalesAndOpsScreen() {
         apiRequest<Product[]>('/api/products', { token }),
         apiRequest<PickableUnit[]>(`/api/units?status=${unitStatus}`, { token }),
         apiRequest<CreditReminderRow[]>('/api/credit-reminders', { token }),
+        apiRequest<DealerBillDetail[]>('/api/dealer-bills', { token }),
+        apiRequest<DealerStockRequestRow[]>('/api/dealer-stock-requests', { token }),
       ]);
       setCustomers(custList);
-      if (!saleCustomerId && custList.length > 0) setSaleCustomerId(custList[0].id);
+      setSaleCustomerId((prev) =>
+        prev && custList.some((c) => c.id === prev) ? prev : (custList[0]?.id ?? ''),
+      );
       setSales(salesList);
+      setDealerBills(dBills);
+      setDealerStockRequests(dReqs);
       setCreditReminders(remList);
       setDealers(dealerList);
       if (!transferDealerId && dealerList.length > 0) setTransferDealerId(dealerList[0].id);
@@ -345,6 +372,24 @@ export default function SalesAndOpsScreen() {
     });
   }, [sales, billSearch, billFilter]);
 
+  const filteredDealerBills = useMemo(() => {
+    const q = billSearch.trim().toLowerCase();
+    if (!q) return dealerBills;
+    return dealerBills.filter(
+      (b) =>
+        b.transferNumber.toLowerCase().includes(q) ||
+        b.dealer.name.toLowerCase().includes(q) ||
+        b.dealer.code.toLowerCase().includes(q) ||
+        Boolean(b.stockRequest?.requestNumber.toLowerCase().includes(q)) ||
+        b.items.some((it) => it.product.name.toLowerCase().includes(q)),
+    );
+  }, [dealerBills, billSearch]);
+
+  const pendingStockRequests = useMemo(
+    () => dealerStockRequests.filter((r) => r.status === 'PENDING'),
+    [dealerStockRequests],
+  );
+
   const filteredSaleCustomers = useMemo(() => {
     const q = saleCustomerSearch.trim().toLowerCase();
     if (!q) return customers.slice(0, 12);
@@ -400,9 +445,9 @@ export default function SalesAndOpsScreen() {
     () =>
       selectedSaleSerials.filter((sn) => {
         const unit = availableUnits.find((u) => u.serialNumber === sn);
-        return Boolean(unitBarcodes[sn]?.trim() || unit?.barcode);
+        return Boolean(unitBarcodes[sn]?.trim() || unit?.barcode || (isDealer && unit?.serialNumber));
       }).length,
-    [selectedSaleSerials, unitBarcodes, availableUnits],
+    [selectedSaleSerials, unitBarcodes, availableUnits, isDealer],
   );
 
   const filteredDirectoryCustomers = useMemo(() => {
@@ -683,6 +728,56 @@ export default function SalesAndOpsScreen() {
     }
   }
 
+  async function handleApproveStockRequest(
+    reqRow: DealerStockRequestRow,
+    items: ApprovedStockRequestItemInput[],
+  ) {
+    if (!token) return;
+    setActionRequestId(reqRow.id);
+    try {
+      const approved = await apiRequest<DealerStockRequestRow>(
+        `/api/dealer-stock-requests/${reqRow.id}/approve`,
+        { method: 'PATCH', token, body: { items } },
+      );
+      if (approved.transfer) {
+        setActiveDealerBill(approved.transfer);
+      }
+      setMsg({
+        text: `Approved ${reqRow.requestNumber} — stock transferred to ${reqRow.dealer.name} and bill ${approved.transfer?.transferNumber ?? ''} generated!`,
+        tone: 'success',
+      });
+      await loadOps();
+    } catch (err) {
+      setMsg({
+        text: err instanceof Error ? err.message : 'Failed to approve dealer stock request',
+        tone: 'error',
+      });
+    } finally {
+      setActionRequestId(null);
+    }
+  }
+
+  async function handleRejectStockRequest(reqRow: DealerStockRequestRow) {
+    if (!token) return;
+    setActionRequestId(reqRow.id);
+    try {
+      await apiRequest(`/api/dealer-stock-requests/${reqRow.id}/reject`, {
+        method: 'PATCH',
+        token,
+        body: { reviewNotes: 'Rejected by Owner' },
+      });
+      setMsg({ text: `Rejected stock request ${reqRow.requestNumber}.`, tone: 'success' });
+      await loadOps();
+    } catch (err) {
+      setMsg({
+        text: err instanceof Error ? err.message : 'Failed to reject dealer stock request',
+        tone: 'error',
+      });
+    } finally {
+      setActionRequestId(null);
+    }
+  }
+
   async function handleTransferStock() {
     if (!token || !transferDealerId) return;
     if (selectedTransferSerials.length === 0) {
@@ -796,14 +891,25 @@ export default function SalesAndOpsScreen() {
 
   const tabOptions: Array<{ value: OpsTab; label: string }> = isDealer
     ? [
-        { value: 'sales', label: 'Billing & Sales' },
+        { value: 'sales', label: 'New Bill' },
+        { value: 'customer_bills', label: `Customer Bills (${sales.length})` },
+        { value: 'dealer_bills', label: `Stock Purchase Bills (${dealerBills.length})` },
+        { value: 'purchases', label: 'Order Stock' },
         { value: 'customers', label: `Customers (${customers.length})` },
         { value: 'payments', label: 'Payments' },
       ]
     : [
-        { value: 'sales', label: 'Billing & Sales' },
+        { value: 'sales', label: 'New Bill' },
+        { value: 'customer_bills', label: `Customer Bills (${sales.length})` },
+        { value: 'dealer_bills', label: `Dealer Bills (${dealerBills.length})` },
         { value: 'customers', label: `Customers (${customers.length})` },
-        { value: 'dealers', label: 'Dealers & Transfers' },
+        {
+          value: 'dealers',
+          label:
+            pendingStockRequests.length > 0
+              ? `Dealers (${pendingStockRequests.length} Req)`
+              : 'Dealers & Transfers',
+        },
         { value: 'purchases', label: 'Purchases' },
         { value: 'payments', label: 'Payments' },
       ];
@@ -1102,31 +1208,44 @@ export default function SalesAndOpsScreen() {
                       </View>
 
                       {units.map((u, idx) => {
-                        const savedBarcode = unitBarcodes[u.serialNumber] ?? u.barcode ?? '';
+                        const ownerBarcode = u.barcode || u.serialNumber;
+                        const savedBarcode = isDealer
+                          ? ownerBarcode
+                          : unitBarcodes[u.serialNumber] ?? u.barcode ?? '';
                         return (
                           <View key={u.id} style={styles.unitSlotRow}>
                             <View style={styles.unitSlotHeader}>
                               <Text style={styles.unitSlotTitle}>
-                                #{idx + 1} Serial: {u.serialNumber}
+                                #{idx + 1} Barcode: {ownerBarcode} (Serial: {u.serialNumber})
                               </Text>
-                              <ErpButton
-                                title="Scan"
-                                icon="barcode-outline"
-                                variant="secondary"
-                                style={styles.slotBtn}
-                                onPress={() => setScannerFor(`unit-scan:${u.serialNumber}`)}
-                              />
+                              {!isDealer ? (
+                                <ErpButton
+                                  title="Scan"
+                                  icon="barcode-outline"
+                                  variant="secondary"
+                                  style={styles.slotBtn}
+                                  onPress={() => setScannerFor(`unit-scan:${u.serialNumber}`)}
+                                />
+                              ) : (
+                                <StatusPill label="Owner Barcode" tone="info" />
+                              )}
                             </View>
-                            <TextInput
-                              style={styles.slotBarcodeInput}
-                              value={savedBarcode}
-                              onChangeText={(val) =>
-                                setUnitBarcodes((prev) => ({ ...prev, [u.serialNumber]: val }))
-                              }
-                              placeholder={`Scan or type barcode for ${u.serialNumber}...`}
-                              placeholderTextColor={ErpColors.textMuted}
-                              autoCapitalize="characters"
-                            />
+                            {isDealer ? (
+                              <Text style={styles.sub}>
+                                Assigned by Owner: {ownerBarcode} (Warranty starts for Customer when billed)
+                              </Text>
+                            ) : (
+                              <TextInput
+                                style={styles.slotBarcodeInput}
+                                value={savedBarcode}
+                                onChangeText={(val) =>
+                                  setUnitBarcodes((prev) => ({ ...prev, [u.serialNumber]: val }))
+                                }
+                                placeholder={`Scan or type barcode for ${u.serialNumber}...`}
+                                placeholderTextColor={ErpColors.textMuted}
+                                autoCapitalize="characters"
+                              />
+                            )}
                           </View>
                         );
                       })}
@@ -1407,7 +1526,11 @@ export default function SalesAndOpsScreen() {
               onPress={() => void handleCreateSale()}
             />
           </ErpCard>
+        </>
+      ) : null}
 
+      {tab === 'customer_bills' ? (
+        <>
           {creditReminders.length > 0 ? (
             <ErpCard
               title={`Credit / Baki Reminders (${creditReminders.length})`}
@@ -1484,8 +1607,8 @@ export default function SalesAndOpsScreen() {
           ) : null}
 
           <ErpCard
-            title={`Saved Bills & Invoices (${filteredSavedBills.length})`}
-            subtitle="Search bills or filter unpaid Credit / Baki bills"
+            title={`Customer Bills (${filteredSavedBills.length})`}
+            subtitle="Retail customer invoices, warranty status, and Credit / Baki dues"
             icon="document-text-outline"
             rightSlot={
               <ErpButton
@@ -1498,7 +1621,7 @@ export default function SalesAndOpsScreen() {
             }
           >
             <ErpInput
-              label="Search Bills (Customer Name, Phone, or Bill #)"
+              label="Search Customer Bills (Name, Phone, or Bill #)"
               value={billSearch}
               onChangeText={setBillSearch}
               placeholder="Search Rajesh, 98765, INV-2026..."
@@ -1511,6 +1634,9 @@ export default function SalesAndOpsScreen() {
                 { value: 'CREDIT', label: `Credit / Baki (${unpaidSales.length})` },
               ]}
             />
+            {filteredSavedBills.length === 0 ? (
+              <Text style={styles.sub}>No customer bills found yet.</Text>
+            ) : null}
             {filteredSavedBills.map((s) => {
               const due = Math.max(0, Number(s.totalAmount) - Number(s.paidAmount));
               return (
@@ -1536,6 +1662,19 @@ export default function SalesAndOpsScreen() {
                       <Text style={styles.warrantyTag}>
                         {s.warranties.length} {s.warranties.length === 1 ? 'Battery' : 'Batteries'} •{' '}
                         {s.warranties[0].durationMonths ?? 36} Months warranty
+                      </Text>
+                    ) : null}
+                    {s.items && s.items.some((it) => it.units.length > 0) ? (
+                      <Text style={styles.sub}>
+                        Barcodes:{' '}
+                        {(() => {
+                          const allCodes = s.items!.flatMap((it) =>
+                            it.units.map((u) => u.barcode || u.serialNumber),
+                          );
+                          return allCodes.length <= 3
+                            ? allCodes.join(', ')
+                            : `${allCodes.slice(0, 3).join(', ')} (+${allCodes.length - 3} more)`;
+                        })()}
                       </Text>
                     ) : null}
                   </View>
@@ -1589,6 +1728,78 @@ export default function SalesAndOpsScreen() {
             })}
           </ErpCard>
         </>
+      ) : null}
+
+      {tab === 'dealer_bills' ? (
+        <ErpCard
+          title={
+            isDealer
+              ? `Stock Purchase Bills (${filteredDealerBills.length})`
+              : `Dealer Bills (${filteredDealerBills.length})`
+          }
+          subtitle={
+            isDealer
+              ? 'Stock bills received from Owner after stock request approval'
+              : 'Bills generated for Dealers on stock transfer / request approval'
+          }
+          icon="receipt-outline"
+        >
+          <ErpInput
+            label={
+              isDealer
+                ? 'Search Stock Purchase Bills (Bill #, Order #, Model)'
+                : 'Search Dealer Bills (Bill #, Dealer Name, Order #)'
+            }
+            value={billSearch}
+            onChangeText={setBillSearch}
+            placeholder="Search TRF-2026, REQ-2026, Apex..."
+          />
+          {filteredDealerBills.length === 0 ? (
+            <Text style={styles.sub}>
+              {isDealer
+                ? 'No stock purchase bills from Owner yet. Go to Order Stock to request batteries.'
+                : 'No dealer bills generated yet. Approve a dealer stock request or transfer stock.'}
+            </Text>
+          ) : (
+            filteredDealerBills.map((b) => {
+              const totalQty = b.items.reduce((sum, it) => sum + it.quantity, 0);
+              return (
+                <View key={b.id} style={styles.rowCard}>
+                  <View style={{ flex: 1, gap: 3 }}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <Text style={styles.rowTitle}>{b.transferNumber}</Text>
+                      <StatusPill
+                        label={
+                          b.stockRequest
+                            ? `Order ${b.stockRequest.requestNumber}`
+                            : 'STOCK BILL'
+                        }
+                        tone="info"
+                      />
+                    </View>
+                    <Text style={styles.sub}>
+                      {b.dealer.name} ({b.dealer.code}) • {formatDate(b.transferredAt)} • {totalQty}{' '}
+                      {totalQty === 1 ? 'battery' : 'batteries'}
+                    </Text>
+                    <Text style={styles.warrantyTag}>
+                      {b.items.map((it) => `${it.product.name} × ${it.quantity}`).join(' • ')}
+                    </Text>
+                  </View>
+                  <View style={{ alignItems: 'flex-end', gap: 6 }}>
+                    <Text style={styles.amount}>{formatCurrency(b.totalAmount)}</Text>
+                    <ErpButton
+                      title="View Bill"
+                      icon="document-text-outline"
+                      variant="secondary"
+                      style={styles.miniBtn}
+                      onPress={() => setActiveDealerBill(b)}
+                    />
+                  </View>
+                </View>
+              );
+            })
+          )}
+        </ErpCard>
       ) : null}
 
       {tab === 'customers' ? (
@@ -1722,6 +1933,26 @@ export default function SalesAndOpsScreen() {
       {tab === 'dealers' && !isDealer ? (
         <>
           <ErpCard
+            title={`Dealer Stock Requests (${pendingStockRequests.length} Pending)`}
+            subtitle={
+              isAdmin
+                ? 'Approve dealer orders against Shop Stock to auto-transfer & generate Dealer Bill'
+                : 'View only — Only Owner (Admin) can approve or reject dealer stock orders'
+            }
+            icon="notifications-outline"
+          >
+            <DealerStockRequestList
+              requests={dealerStockRequests}
+              canApprove={isAdmin}
+              actionRequestId={actionRequestId}
+              onApprove={(r, items) => void handleApproveStockRequest(r, items)}
+              onReject={(r) => void handleRejectStockRequest(r)}
+              onOpenBill={setActiveDealerBill}
+              emptyMessage="No stock requests from dealers yet."
+            />
+          </ErpCard>
+
+          <ErpCard
             title="Transfer Shop Stock to Dealer"
             subtitle="Dealer transfers NEVER start warranty"
             icon="swap-horizontal-outline"
@@ -1774,6 +2005,39 @@ export default function SalesAndOpsScreen() {
                 />
               </View>
             ))}
+          </ErpCard>
+        </>
+      ) : null}
+
+      {tab === 'purchases' && isDealer ? (
+        <>
+          <ErpCard
+            title="Order Stock from Owner"
+            subtitle="Request multiple battery models & quantities when your dealer stock runs low"
+            icon="cart-outline"
+          >
+            <DealerStockOrderForm
+              token={token}
+              products={products}
+              onSuccess={async (message) => {
+                setMsg({ text: message, tone: 'success' });
+                await loadOps();
+              }}
+              onError={(errMsg) => setMsg({ text: errMsg, tone: 'error' })}
+            />
+          </ErpCard>
+
+          <ErpCard
+            title={`My Stock Orders & Bills (${dealerStockRequests.length})`}
+            subtitle="Track approval status and open generated Stock Purchase Bills"
+            icon="document-text-outline"
+          >
+            <DealerStockRequestList
+              requests={dealerStockRequests}
+              canApprove={false}
+              onOpenBill={setActiveDealerBill}
+              emptyMessage="No stock orders sent to Owner yet."
+            />
           </ErpCard>
         </>
       ) : null}
@@ -1983,6 +2247,8 @@ export default function SalesAndOpsScreen() {
           setTab('payments');
         }}
       />
+
+      <DealerBillModal bill={activeDealerBill} onClose={() => setActiveDealerBill(null)} />
 
       <QrScannerModal
         visible={scannerFor !== null}

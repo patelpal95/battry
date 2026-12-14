@@ -7,9 +7,35 @@ import {
   requireRole,
   type AuthenticatedRequest,
 } from '../middleware/auth';
-import { HttpError, asyncHandler, generateDocNumber } from '../utils/codes';
+import { HttpError, addMonths, asyncHandler, generateDocNumber } from '../utils/codes';
 
 const warrantyRouter = Router();
+
+function resolveDealerOwnerWarranty(unit: {
+  dealerWarrantyStartDate: Date | null;
+  dealerWarrantyEndDate: Date | null;
+  dealerWarrantyMonths: number | null;
+  transferredToDealerAt: Date | null;
+  warrantyMonths: number | null;
+  product: { warrantyMonths: number };
+}) {
+  const startDate = unit.dealerWarrantyStartDate ?? unit.transferredToDealerAt;
+  if (!startDate) return null;
+  const durationMonths =
+    unit.dealerWarrantyMonths ?? unit.warrantyMonths ?? unit.product.warrantyMonths;
+  const endDate = unit.dealerWarrantyEndDate ?? addMonths(startDate, durationMonths);
+  const now = new Date();
+  const daysDiff = Math.ceil((endDate.getTime() - now.getTime()) / (1000 * 60 * 60 * 24));
+  return {
+    startDate,
+    endDate,
+    durationMonths,
+    daysRemaining: Math.max(0, daysDiff),
+    monthsRemaining: Math.max(0, Number((daysDiff / 30.4375).toFixed(1))),
+    monthsOverdue: daysDiff < 0 ? Number((Math.abs(daysDiff) / 30.4375).toFixed(1)) : 0,
+    isActive: endDate >= now,
+  };
+}
 
 /**
  * Issues a replacement battery from shop stock and carries forward the OLD battery's
@@ -22,18 +48,45 @@ async function issueReplacementBatteryInTx(
     oldUnitId: string;
     oldUnitSerial: string;
     originalWarranty: Warranty;
+    dealerId?: string | null;
   },
 ) {
-  const repUnit = await tx.batteryUnit.findUnique({
-    where: { serialNumber: params.replacementSerial },
+  const repUnit = await tx.batteryUnit.findFirst({
+    where: {
+      OR: [
+        { serialNumber: { equals: params.replacementSerial, mode: 'insensitive' } },
+        { barcode: { equals: params.replacementSerial, mode: 'insensitive' } },
+        { qrCodeId: { equals: params.replacementSerial, mode: 'insensitive' } },
+      ],
+    },
     include: { product: true },
   });
 
-  if (!repUnit || repUnit.status !== 'IN_SHOP_STOCK') {
-    throw new HttpError(400, 'Replacement battery unit must exist in shop stock');
-  }
-  if (repUnit.product.shopStockQty < 1) {
-    throw new HttpError(400, 'Insufficient shop stock for replacement unit');
+  if (params.dealerId) {
+    if (!repUnit || repUnit.status !== 'WITH_DEALER' || repUnit.dealerId !== params.dealerId) {
+      throw new HttpError(400, 'Replacement battery unit must exist in your dealer stock');
+    }
+    const dealerStock = await tx.dealerStock.findUnique({
+      where: { dealerId_productId: { dealerId: params.dealerId, productId: repUnit.productId } },
+    });
+    if (!dealerStock || dealerStock.quantity < 1) {
+      throw new HttpError(400, 'Insufficient dealer stock for replacement unit');
+    }
+    await tx.dealerStock.update({
+      where: { dealerId_productId: { dealerId: params.dealerId, productId: repUnit.productId } },
+      data: { quantity: { decrement: 1 } },
+    });
+  } else {
+    if (!repUnit || repUnit.status !== 'IN_SHOP_STOCK') {
+      throw new HttpError(400, 'Replacement battery unit must exist in shop stock');
+    }
+    if (repUnit.product.shopStockQty < 1) {
+      throw new HttpError(400, 'Insufficient shop stock for replacement unit');
+    }
+    await tx.batteryProduct.update({
+      where: { id: repUnit.productId },
+      data: { shopStockQty: { decrement: 1 } },
+    });
   }
 
   await tx.batteryUnit.update({
@@ -44,11 +97,6 @@ async function issueReplacementBatteryInTx(
       soldAt: params.originalWarranty.startDate,
       warrantyMonths: params.originalWarranty.durationMonths,
     },
-  });
-
-  await tx.batteryProduct.update({
-    where: { id: repUnit.productId },
-    data: { shopStockQty: { decrement: 1 } },
   });
 
   await tx.batteryUnit.update({
@@ -92,6 +140,10 @@ warrantyRouter.get(
     });
 
     const q = req.query.q ? String(req.query.q).trim() : '';
+    if (req.user!.role === USER_ROLES.DEALER && !req.user!.dealerId) {
+      res.json({ success: true, data: [] });
+      return;
+    }
     const where: Record<string, unknown> = {};
     if (req.user!.role === USER_ROLES.DEALER && req.user!.dealerId) {
       where.sale = { dealerId: req.user!.dealerId };
@@ -189,6 +241,11 @@ warrantyRouter.get(
       throw new HttpError(404, `No battery found for Barcode or Serial Number "${q}"`);
     }
 
+    const dealerWarranty =
+      req.user!.role !== USER_ROLES.DEALER || unit.dealerId === req.user!.dealerId
+        ? resolveDealerOwnerWarranty(unit)
+        : null;
+
     const w = unit.warranty;
     if (!w) {
       res.json({
@@ -203,6 +260,7 @@ warrantyRouter.get(
             locationType: unit.locationType,
             product: unit.product,
           },
+          dealerWarranty,
           customer: null,
           sale: null,
           warranty: null,
@@ -222,6 +280,8 @@ warrantyRouter.get(
     const monthsOverdue = daysDiff < 0 ? Number((Math.abs(daysDiff) / 30.4375).toFixed(1)) : 0;
 
     const replacedClaim = w.claims.find((c) => c.status === 'REPLACED' && c.replacementUnit);
+    const hideOtherStoreCustomer =
+      req.user!.role === USER_ROLES.DEALER && w.sale.dealerId !== req.user!.dealerId;
 
     res.json({
       success: true,
@@ -235,7 +295,17 @@ warrantyRouter.get(
           locationType: unit.locationType,
           product: unit.product,
         },
-        customer: w.customer,
+        dealerWarranty,
+        customer: hideOtherStoreCustomer
+          ? {
+              id: w.customer.id,
+              fullName: 'Other Store Customer (Protected)',
+              phone: 'Protected',
+              email: null,
+              address: null,
+              vehicleNumber: null,
+            }
+          : w.customer,
         sale: {
           id: w.sale.id,
           invoiceId: w.sale.invoice?.id ?? null,
@@ -305,6 +375,10 @@ warrantyRouter.get(
   '/claims',
   authenticateToken,
   asyncHandler(async (req: AuthenticatedRequest, res) => {
+    if (req.user!.role === USER_ROLES.DEALER && !req.user!.dealerId) {
+      res.json({ success: true, data: [] });
+      return;
+    }
     const where =
       req.user!.role === USER_ROLES.DEALER && req.user!.dealerId
         ? { warranty: { sale: { dealerId: req.user!.dealerId } } }
@@ -318,6 +392,7 @@ warrantyRouter.get(
         warranty: true,
         batteryUnit: { include: { product: { include: { company: true } } } },
         replacementUnit: { select: { id: true, serialNumber: true, qrCodeId: true } },
+        dealerClaim: { select: { id: true, claimNumber: true, status: true } },
         customer: true,
       },
     });
@@ -344,11 +419,17 @@ warrantyRouter.post(
           { qrCodeId: { equals: serialOrQr, mode: 'insensitive' } },
         ],
       },
-      include: { warranty: true },
+      include: { warranty: { include: { sale: { select: { dealerId: true } } } } },
     });
 
     if (!unit || !unit.warranty) {
       throw new HttpError(404, 'No retail warranty found for this battery unit');
+    }
+
+    if (req.user!.role === USER_ROLES.DEALER) {
+      if (!req.user!.dealerId || unit.warranty.sale.dealerId !== req.user!.dealerId) {
+        throw new HttpError(403, 'Dealers can only submit claims for batteries sold by their own dealer account');
+      }
     }
 
     const now = new Date();
@@ -382,14 +463,19 @@ warrantyRouter.post(
       let resolvedAt: Date | null = null;
 
       if (replacementSerial) {
-        if (req.user!.role !== USER_ROLES.ADMIN && req.user!.role !== USER_ROLES.STAFF) {
-          throw new HttpError(403, 'Only Shop Admin or Staff can issue a replacement battery');
+        if (
+          req.user!.role !== USER_ROLES.ADMIN &&
+          req.user!.role !== USER_ROLES.STAFF &&
+          req.user!.role !== USER_ROLES.DEALER
+        ) {
+          throw new HttpError(403, 'Not authorized to issue a replacement battery');
         }
         const { repUnit } = await issueReplacementBatteryInTx(tx, {
           replacementSerial,
           oldUnitId: unit.id,
           oldUnitSerial: unit.serialNumber,
           originalWarranty: unit.warranty!,
+          dealerId: req.user!.role === USER_ROLES.DEALER ? req.user!.dealerId : null,
         });
 
         replacementUnitId = repUnit.id;
@@ -428,8 +514,8 @@ warrantyRouter.post(
 warrantyRouter.patch(
   '/claims/:id',
   authenticateToken,
-  requireRole(USER_ROLES.ADMIN, USER_ROLES.STAFF),
-  asyncHandler(async (req, res) => {
+  requireRole(USER_ROLES.ADMIN, USER_ROLES.STAFF, USER_ROLES.DEALER),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
     const claimId = String(req.params.id);
     const status = String(req.body?.status ?? '') as ClaimStatus;
     const resolutionNotes = req.body?.resolutionNotes ? String(req.body.resolutionNotes).trim() : null;
@@ -444,10 +530,19 @@ warrantyRouter.patch(
     const updated = await prisma.$transaction(async (tx) => {
       const claim = await tx.warrantyClaim.findUnique({
         where: { id: claimId },
-        include: { warranty: true, batteryUnit: true },
+        include: {
+          warranty: { include: { sale: { select: { dealerId: true } } } },
+          batteryUnit: true,
+        },
       });
       if (!claim) {
         throw new HttpError(404, 'Warranty claim not found');
+      }
+      if (
+        req.user!.role === USER_ROLES.DEALER &&
+        (!req.user!.dealerId || claim.warranty.sale.dealerId !== req.user!.dealerId)
+      ) {
+        throw new HttpError(403, 'Access denied to this warranty claim');
       }
 
       if (
@@ -476,6 +571,7 @@ warrantyRouter.patch(
           oldUnitId: claim.batteryUnitId,
           oldUnitSerial: claim.batteryUnit.serialNumber,
           originalWarranty: claim.warranty,
+          dealerId: req.user!.role === USER_ROLES.DEALER ? req.user!.dealerId : null,
         });
         replacementUnitId = repUnit.id;
       }
@@ -493,6 +589,378 @@ warrantyRouter.patch(
           batteryUnit: { include: { product: true } },
           replacementUnit: true,
           customer: true,
+        },
+      });
+    });
+
+    res.json({ success: true, data: updated });
+  }),
+);
+
+// Dealer -> Owner / Company Warranty Claims (separate from Customer -> Dealer retail warranty!)
+warrantyRouter.get(
+  '/dealer-claims/check/:query',
+  authenticateToken,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const q = String(req.params.query).trim();
+    if (!q) {
+      throw new HttpError(400, 'Battery barcode or serial number is required');
+    }
+
+    const unit = await prisma.batteryUnit.findFirst({
+      where: {
+        OR: [
+          { serialNumber: { equals: q, mode: 'insensitive' } },
+          { barcode: { equals: q, mode: 'insensitive' } },
+          { qrCodeId: { equals: q, mode: 'insensitive' } },
+        ],
+      },
+      include: {
+        product: { include: { company: true } },
+        dealer: { select: { id: true, name: true, code: true, phone: true } },
+        transferItem: {
+          include: {
+            transfer: { select: { id: true, transferNumber: true, transferredAt: true } },
+          },
+        },
+        warranty: {
+          select: {
+            warrantyNumber: true,
+            status: true,
+            startDate: true,
+            endDate: true,
+            durationMonths: true,
+            sale: { select: { dealerId: true, invoiceNumber: true, soldAt: true } },
+          },
+        },
+      },
+    });
+
+    if (!unit) {
+      throw new HttpError(404, `No battery found for "${q}"`);
+    }
+
+    const unitDealerId = unit.dealerId ?? unit.warranty?.sale?.dealerId ?? null;
+    if (req.user!.role === USER_ROLES.DEALER && unitDealerId !== req.user!.dealerId) {
+      throw new HttpError(403, 'You can only check Owner warranty on batteries transferred to your dealer account');
+    }
+
+    const ownerWarranty = resolveDealerOwnerWarranty(unit);
+    res.json({
+      success: true,
+      data: {
+        unit: {
+          serialNumber: unit.serialNumber,
+          barcode: unit.barcode || unit.serialNumber,
+          qrCodeId: unit.qrCodeId,
+          status: unit.status,
+          product: unit.product,
+        },
+        dealer: unit.dealer,
+        transfer: unit.transferItem?.transfer ?? null,
+        ownerWarranty,
+        customerWarranty: unit.warranty
+          ? {
+              warrantyNumber: unit.warranty.warrantyNumber,
+              status: unit.warranty.status,
+              startDate: unit.warranty.startDate,
+              endDate: unit.warranty.endDate,
+              durationMonths: unit.warranty.durationMonths,
+              invoiceNumber: unit.warranty.sale.invoiceNumber,
+            }
+          : null,
+        decision: !ownerWarranty
+          ? {
+              canApproveAndReplace: false,
+              message:
+                'NOT TRANSFERRED TO DEALER — No Owner-to-Dealer warranty exists for this battery. Claim cannot be approved.',
+            }
+          : ownerWarranty.isActive
+            ? {
+                canApproveAndReplace: true,
+                message: `OWNER → DEALER WARRANTY IS ACTIVE (${ownerWarranty.durationMonths} Months from ${ownerWarranty.startDate.toDateString()}, ${ownerWarranty.monthsRemaining} Months remaining until ${ownerWarranty.endDate.toDateString()}) — Replacement allowed.`,
+              }
+            : {
+                canApproveAndReplace: false,
+                message: `OWNER → DEALER WARRANTY EXPIRED on ${ownerWarranty.endDate.toDateString()} (${ownerWarranty.monthsOverdue} Months ago). Warranty will NOT be approved for Dealer.`,
+              },
+      },
+    });
+  }),
+);
+
+warrantyRouter.get(
+  '/dealer-claims',
+  authenticateToken,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    if (req.user!.role === USER_ROLES.DEALER && !req.user!.dealerId) {
+      res.json({ success: true, data: [] });
+      return;
+    }
+    const where: Prisma.DealerWarrantyClaimWhereInput =
+      req.user!.role === USER_ROLES.DEALER && req.user!.dealerId
+        ? { dealerId: req.user!.dealerId }
+        : {};
+
+    const rows = await prisma.dealerWarrantyClaim.findMany({
+      where,
+      orderBy: { claimedAt: 'desc' },
+      take: 100,
+      include: {
+        dealer: { select: { id: true, name: true, code: true, phone: true } },
+        batteryUnit: {
+          include: {
+            product: { include: { company: true } },
+            transferItem: {
+              include: {
+                transfer: { select: { id: true, transferNumber: true, transferredAt: true } },
+              },
+            },
+          },
+        },
+        replacementUnit: {
+          select: {
+            id: true,
+            serialNumber: true,
+            barcode: true,
+            qrCodeId: true,
+            dealerWarrantyEndDate: true,
+          },
+        },
+        customerClaim: {
+          select: { id: true, claimNumber: true, claimedAt: true, issueDescription: true },
+        },
+        submittedByUser: { select: { id: true, fullName: true } },
+        reviewedByUser: { select: { id: true, fullName: true } },
+      },
+    });
+
+    res.json({
+      success: true,
+      data: rows.map((row) => ({
+        ...row,
+        ownerWarranty: resolveDealerOwnerWarranty(row.batteryUnit),
+      })),
+    });
+  }),
+);
+
+warrantyRouter.post(
+  '/dealer-claims',
+  authenticateToken,
+  requireRole(USER_ROLES.DEALER, USER_ROLES.ADMIN),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const serialOrQr = String(req.body?.serialOrQr ?? '').trim();
+    const issueDescription = String(req.body?.issueDescription ?? '').trim();
+    const customerClaimId = req.body?.customerClaimId
+      ? String(req.body.customerClaimId).trim()
+      : null;
+
+    if (!serialOrQr || !issueDescription) {
+      throw new HttpError(400, 'Battery barcode/serial and issue description are required');
+    }
+
+    const unit = await prisma.batteryUnit.findFirst({
+      where: {
+        OR: [
+          { serialNumber: { equals: serialOrQr, mode: 'insensitive' } },
+          { barcode: { equals: serialOrQr, mode: 'insensitive' } },
+          { qrCodeId: { equals: serialOrQr, mode: 'insensitive' } },
+        ],
+      },
+      include: {
+        product: { include: { company: true } },
+        warranty: { include: { sale: { select: { dealerId: true } } } },
+        dealerClaims: { where: { status: { in: ['PENDING', 'APPROVED', 'REPLACED'] } } },
+      },
+    });
+
+    if (!unit) {
+      throw new HttpError(404, `No battery unit found for "${serialOrQr}"`);
+    }
+
+    const dealerId =
+      user.role === USER_ROLES.DEALER
+        ? user.dealerId
+        : (req.body?.dealerId ? String(req.body.dealerId).trim() : null) ??
+          unit.dealerId ??
+          unit.warranty?.sale?.dealerId ??
+          null;
+
+    if (!dealerId) {
+      throw new HttpError(400, 'This battery is not linked to a dealer account');
+    }
+
+    if (
+      user.role === USER_ROLES.DEALER &&
+      unit.dealerId !== dealerId &&
+      unit.warranty?.sale?.dealerId !== dealerId
+    ) {
+      throw new HttpError(403, 'You can only claim warranty on batteries transferred to your dealer account');
+    }
+
+    const ownerWarranty = resolveDealerOwnerWarranty(unit);
+    if (!ownerWarranty) {
+      throw new HttpError(
+        400,
+        'No Owner-to-Dealer transfer warranty record found for this battery.',
+      );
+    }
+    if (!ownerWarranty.isActive) {
+      throw new HttpError(
+        400,
+        `Owner-to-Dealer warranty (${ownerWarranty.durationMonths} Months) expired on ${ownerWarranty.endDate.toDateString()}. Cannot claim from Owner.`,
+      );
+    }
+
+    if (unit.dealerClaims.length > 0) {
+      throw new HttpError(
+        409,
+        `An active/resolved Owner warranty claim (${unit.dealerClaims[0].claimNumber}) already exists for this battery.`,
+      );
+    }
+
+    const created = await prisma.dealerWarrantyClaim.create({
+      data: {
+        claimNumber: generateDocNumber('DCLM'),
+        dealerId,
+        batteryUnitId: unit.id,
+        customerClaimId,
+        submittedByUserId: user.userId,
+        issueDescription,
+        status: 'PENDING',
+      },
+      include: {
+        dealer: { select: { id: true, name: true, code: true, phone: true } },
+        batteryUnit: { include: { product: { include: { company: true } } } },
+        customerClaim: { select: { id: true, claimNumber: true } },
+      },
+    });
+
+    res.status(201).json({
+      success: true,
+      data: {
+        ...created,
+        ownerWarranty,
+      },
+    });
+  }),
+);
+
+warrantyRouter.patch(
+  '/dealer-claims/:id',
+  authenticateToken,
+  requireRole(USER_ROLES.ADMIN),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const claimId = String(req.params.id);
+    const status = String(req.body?.status ?? '').toUpperCase() as ClaimStatus;
+    const resolutionNotes = req.body?.resolutionNotes ? String(req.body.resolutionNotes).trim() : null;
+    const replacementSerial = req.body?.replacementSerial
+      ? String(req.body.replacementSerial).trim()
+      : null;
+
+    if (!['APPROVED', 'REPLACED', 'REJECTED'].includes(status)) {
+      throw new HttpError(400, 'Status must be APPROVED, REPLACED, or REJECTED');
+    }
+
+    const updated = await prisma.$transaction(async (tx) => {
+      const claim = await tx.dealerWarrantyClaim.findUnique({
+        where: { id: claimId },
+        include: {
+          batteryUnit: { include: { product: true } },
+        },
+      });
+      if (!claim) {
+        throw new HttpError(404, 'Dealer warranty claim not found');
+      }
+      if (claim.status === 'REPLACED' || claim.status === 'REJECTED') {
+        throw new HttpError(400, `Claim ${claim.claimNumber} is already ${claim.status}`);
+      }
+
+      const ownerWarranty = resolveDealerOwnerWarranty(claim.batteryUnit);
+      if ((status === 'APPROVED' || status === 'REPLACED') && (!ownerWarranty || !ownerWarranty.isActive)) {
+        throw new HttpError(
+          400,
+          'Owner-to-Dealer warranty is expired or missing. Cannot approve/replace.',
+        );
+      }
+
+      let replacementUnitId: string | null = null;
+      if (status === 'REPLACED') {
+        if (!replacementSerial) {
+          throw new HttpError(400, 'Select a replacement battery from Shop Stock');
+        }
+        const repUnit = await tx.batteryUnit.findFirst({
+          where: {
+            OR: [
+              { serialNumber: { equals: replacementSerial, mode: 'insensitive' } },
+              { barcode: { equals: replacementSerial, mode: 'insensitive' } },
+              { qrCodeId: { equals: replacementSerial, mode: 'insensitive' } },
+            ],
+          },
+          include: { product: true },
+        });
+        if (!repUnit || repUnit.status !== 'IN_SHOP_STOCK' || repUnit.locationType !== 'SHOP') {
+          throw new HttpError(400, 'Replacement battery unit must be available in Shop Stock');
+        }
+        if (repUnit.product.shopStockQty < 1) {
+          throw new HttpError(400, `Insufficient shop stock for ${repUnit.product.name}`);
+        }
+
+        const now = new Date();
+        // Return defective battery to Owner/Company as scrapped & deduct shop stock for replacement
+        await tx.batteryUnit.update({
+          where: { id: claim.batteryUnitId },
+          data: { status: 'SCRAPPED', locationType: 'SHOP', dealerId: null },
+        });
+        await tx.batteryProduct.update({
+          where: { id: repUnit.productId },
+          data: { shopStockQty: { decrement: 1 } },
+        });
+        await tx.batteryUnit.update({
+          where: { id: repUnit.id },
+          data: {
+            status: 'WITH_DEALER',
+            locationType: 'DEALER',
+            dealerId: claim.dealerId,
+            barcode: repUnit.barcode || repUnit.serialNumber,
+            transferredToDealerAt: now,
+            dealerWarrantyMonths: ownerWarranty!.durationMonths,
+            dealerWarrantyStartDate: ownerWarranty!.startDate,
+            dealerWarrantyEndDate: ownerWarranty!.endDate,
+          },
+        });
+        await tx.dealerStock.upsert({
+          where: { dealerId_productId: { dealerId: claim.dealerId, productId: repUnit.productId } },
+          update: { quantity: { increment: 1 } },
+          create: { dealerId: claim.dealerId, productId: repUnit.productId, quantity: 1 },
+        });
+        replacementUnitId = repUnit.id;
+      }
+
+      return tx.dealerWarrantyClaim.update({
+        where: { id: claimId },
+        data: {
+          status,
+          resolutionNotes,
+          replacementUnitId,
+          reviewedByUserId: req.user!.userId,
+          resolvedAt: new Date(),
+        },
+        include: {
+          dealer: { select: { id: true, name: true, code: true, phone: true } },
+          batteryUnit: { include: { product: { include: { company: true } } } },
+          replacementUnit: {
+            select: {
+              id: true,
+              serialNumber: true,
+              barcode: true,
+              qrCodeId: true,
+              dealerWarrantyEndDate: true,
+            },
+          },
+          customerClaim: { select: { id: true, claimNumber: true } },
         },
       });
     });

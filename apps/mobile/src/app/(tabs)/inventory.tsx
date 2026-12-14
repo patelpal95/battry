@@ -4,6 +4,13 @@ import { useFocusEffect } from 'expo-router';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Image, Linking, Platform, StyleSheet, Text, View } from 'react-native';
 
+import { DealerBillModal, type DealerBillDetail } from '@/components/DealerBillModal';
+import { DealerStockOrderForm } from '@/components/DealerStockOrderForm';
+import {
+  DealerStockRequestList,
+  type ApprovedStockRequestItemInput,
+  type DealerStockRequestRow,
+} from '@/components/DealerStockRequestList';
 import { ErpButton } from '@/components/ErpButton';
 import { ErpCard } from '@/components/ErpCard';
 import { ErpInput } from '@/components/ErpInput';
@@ -84,6 +91,9 @@ interface UnitRow {
   qrCodeId: string;
   status: string;
   locationType: string;
+  dealerWarrantyMonths?: number | null;
+  dealerWarrantyStartDate?: string | null;
+  dealerWarrantyEndDate?: string | null;
   product: { name: string; company: { name: string } };
   dealer?: { name: string } | null;
 }
@@ -130,6 +140,10 @@ export default function InventoryScreen() {
     stockRetailValue: 0,
   });
   const [movements, setMovements] = useState<StockMovementRow[]>([]);
+  const [stockRequests, setStockRequests] = useState<DealerStockRequestRow[]>([]);
+  const [showDealerOrderForm, setShowDealerOrderForm] = useState(true);
+  const [actionRequestId, setActionRequestId] = useState<string | null>(null);
+  const [activeDealerBill, setActiveDealerBill] = useState<DealerBillDetail | null>(null);
   const [stockSearch, setStockSearch] = useState('');
   const [stockFilter, setStockFilter] = useState<StockFilter>('ALL');
 
@@ -173,7 +187,7 @@ export default function InventoryScreen() {
       if (statusFilter !== 'ALL') params.set('status', statusFilter);
       const query = params.toString() ? `?${params.toString()}` : '';
 
-      const [inv, prods, comps, unitList, supList] = await Promise.all([
+      const [inv, prods, comps, unitList, supList, reqList] = await Promise.all([
         apiRequest<{
           shopInventory: Product[];
           dealerInventory: DealerStockRow[];
@@ -184,6 +198,7 @@ export default function InventoryScreen() {
         apiRequest<Company[]>('/api/companies', { token }),
         apiRequest<UnitRow[]>(`/api/units${query}`, { token }),
         isAdmin ? apiRequest<Supplier[]>('/api/suppliers', { token }) : Promise.resolve([] as Supplier[]),
+        apiRequest<DealerStockRequestRow[]>('/api/dealer-stock-requests', { token }),
       ]);
       setShopStock(inv.shopInventory);
       setDealerStock(inv.dealerInventory);
@@ -192,6 +207,7 @@ export default function InventoryScreen() {
       setProducts(prods);
       setCompanies(comps);
       setSuppliers(supList);
+      setStockRequests(reqList);
       if (!prodCompanyId && comps.length > 0) setProdCompanyId(comps[0].id);
       if (!genProductId && prods.length > 0) {
         setGenProductId(prods[0].id);
@@ -245,6 +261,56 @@ export default function InventoryScreen() {
     setQpPreselectId(product.id);
     setShowQuickPurchase(true);
     setSection('stock');
+  }
+
+  async function handleApproveStockRequest(
+    reqRow: DealerStockRequestRow,
+    items: ApprovedStockRequestItemInput[],
+  ) {
+    if (!token) return;
+    setActionRequestId(reqRow.id);
+    try {
+      const approved = await apiRequest<DealerStockRequestRow>(
+        `/api/dealer-stock-requests/${reqRow.id}/approve`,
+        { method: 'PATCH', token, body: { items } },
+      );
+      if (approved.transfer) {
+        setActiveDealerBill(approved.transfer);
+      }
+      setMsg({
+        text: `Approved ${reqRow.requestNumber} — stock deducted from Shop, added to ${reqRow.dealer.name}, and bill ${approved.transfer?.transferNumber ?? ''} generated!`,
+        tone: 'success',
+      });
+      await loadAll();
+    } catch (err) {
+      setMsg({
+        text: err instanceof Error ? err.message : 'Failed to approve dealer stock request',
+        tone: 'error',
+      });
+    } finally {
+      setActionRequestId(null);
+    }
+  }
+
+  async function handleRejectStockRequest(reqRow: DealerStockRequestRow) {
+    if (!token) return;
+    setActionRequestId(reqRow.id);
+    try {
+      await apiRequest(`/api/dealer-stock-requests/${reqRow.id}/reject`, {
+        method: 'PATCH',
+        token,
+        body: { reviewNotes: 'Rejected by Owner' },
+      });
+      setMsg({ text: `Rejected stock request ${reqRow.requestNumber}.`, tone: 'success' });
+      await loadAll();
+    } catch (err) {
+      setMsg({
+        text: err instanceof Error ? err.message : 'Failed to reject dealer stock request',
+        tone: 'error',
+      });
+    } finally {
+      setActionRequestId(null);
+    }
   }
 
   async function handleCreateCompany() {
@@ -444,6 +510,56 @@ export default function InventoryScreen() {
             />
           </View>
 
+          {isDealer ? (
+            <ErpCard
+              title="Order / Request Stock from Owner"
+              subtitle="When your stock runs low, request batteries here — Owner approves & sends bill"
+              icon="cart-outline"
+              rightSlot={
+                <ErpButton
+                  title={showDealerOrderForm ? 'Close' : '+ Order Stock'}
+                  icon={showDealerOrderForm ? 'close-outline' : 'add-outline'}
+                  variant={showDealerOrderForm ? 'outline' : 'primary'}
+                  style={styles.smallBtn}
+                  onPress={() => setShowDealerOrderForm((v) => !v)}
+                />
+              }
+            >
+              {showDealerOrderForm ? (
+                <DealerStockOrderForm
+                  token={token}
+                  products={products}
+                  onSuccess={async (message) => {
+                    setMsg({ text: message, tone: 'success' });
+                    await loadAll();
+                  }}
+                  onError={(errMsg) => setMsg({ text: errMsg, tone: 'error' })}
+                />
+              ) : null}
+            </ErpCard>
+          ) : null}
+
+          {!isDealer && stockRequests.some((r) => r.status === 'PENDING') ? (
+            <ErpCard
+              title={`Dealer Stock Requests (${stockRequests.filter((r) => r.status === 'PENDING').length} Pending)`}
+              subtitle={
+                isAdmin
+                  ? 'Approve to deduct Shop Stock, transfer to Dealer Stock & auto-generate Dealer Bill'
+                  : 'View only — Only Owner (Admin) can approve or reject dealer stock orders'
+              }
+              icon="notifications-outline"
+            >
+              <DealerStockRequestList
+                requests={stockRequests.filter((r) => r.status === 'PENDING')}
+                canApprove={isAdmin}
+                actionRequestId={actionRequestId}
+                onApprove={(r, items) => void handleApproveStockRequest(r, items)}
+                onReject={(r) => void handleRejectStockRequest(r)}
+                onOpenBill={setActiveDealerBill}
+              />
+            </ErpCard>
+          ) : null}
+
           {!isDealer && isAdmin ? (
             <ErpCard
               title="Purchase / Add New Stock (Updates Live Stock)"
@@ -565,6 +681,30 @@ export default function InventoryScreen() {
           </ErpCard>
 
           <ErpCard
+            title={isDealer ? 'My Stock Orders & Bills from Owner' : `All Dealer Stock Requests (${stockRequests.length})`}
+            subtitle={
+              isDealer
+                ? 'Track Owner approval and open generated Stock Purchase Bills'
+                : 'History of dealer stock requests & generated transfer bills'
+            }
+            icon="receipt-outline"
+          >
+            <DealerStockRequestList
+              requests={stockRequests}
+              canApprove={isAdmin}
+              actionRequestId={actionRequestId}
+              onApprove={(r, items) => void handleApproveStockRequest(r, items)}
+              onReject={(r) => void handleRejectStockRequest(r)}
+              onOpenBill={setActiveDealerBill}
+              emptyMessage={
+                isDealer
+                  ? 'No stock orders requested yet. Use the Order Stock card above.'
+                  : 'No dealer stock requests yet.'
+              }
+            />
+          </ErpCard>
+
+          <ErpCard
             title={`Live Stock Movements (${movements.length})`}
             subtitle="+ Added by Purchase • - Deducted by Retail Bill / Dealer Transfer"
             icon="swap-vertical-outline"
@@ -597,8 +737,9 @@ export default function InventoryScreen() {
 
       {section === 'units' ? (
         <>
-          <ErpCard
-            title="Manufacturer Barcode Generator"
+          {!isDealer ? (
+            <ErpCard
+              title="Manufacturer Barcode Generator"
             subtitle="Create barcodes for manufactured batteries — print stickers & optionally add straight to stock"
             icon="barcode-outline"
             rightSlot={
@@ -723,10 +864,15 @@ export default function InventoryScreen() {
               </View>
             ) : null}
           </ErpCard>
+          ) : null}
 
           <ErpCard
             title="Find Battery by Barcode or Serial"
-            subtitle="Track every battery across Shop Stock, Dealer Stock & Sold Customers"
+            subtitle={
+              isDealer
+                ? 'Barcodes are assigned by Owner/Company on Stock Bills — tap any battery to view/print its barcode'
+                : 'Track every battery across Shop Stock, Dealer Stock & Sold Customers'
+            }
             icon="search-outline"
             rightSlot={
               <ErpButton
@@ -747,12 +893,20 @@ export default function InventoryScreen() {
             <SegmentedBar
               value={statusFilter}
               onChange={setStatusFilter}
-              options={[
-                { value: 'ALL', label: 'All Units' },
-                { value: 'IN_SHOP_STOCK', label: 'In Shop' },
-                { value: 'WITH_DEALER', label: 'With Dealer' },
-                { value: 'SOLD_TO_CUSTOMER', label: 'Sold' },
-              ]}
+              options={
+                isDealer
+                  ? [
+                      { value: 'ALL', label: 'All My Units' },
+                      { value: 'WITH_DEALER', label: 'In My Stock' },
+                      { value: 'SOLD_TO_CUSTOMER', label: 'Sold to Customer' },
+                    ]
+                  : [
+                      { value: 'ALL', label: 'All Units' },
+                      { value: 'IN_SHOP_STOCK', label: 'In Shop' },
+                      { value: 'WITH_DEALER', label: 'With Dealer' },
+                      { value: 'SOLD_TO_CUSTOMER', label: 'Sold' },
+                    ]
+              }
             />
           </ErpCard>
 
@@ -814,6 +968,12 @@ export default function InventoryScreen() {
                     Location: {u.locationType}
                     {u.dealer ? ` (${u.dealer.name})` : ''}
                   </Text>
+                  {u.dealerWarrantyEndDate ? (
+                    <Text style={styles.rowSub}>
+                      Owner Warranty to Dealer: {u.dealerWarrantyMonths ?? 36}m (until{' '}
+                      {new Date(u.dealerWarrantyEndDate).toLocaleDateString('en-IN')})
+                    </Text>
+                  ) : null}
                 </View>
                 <View style={{ alignItems: 'flex-end', gap: 6 }}>
                   <StatusPill
@@ -976,6 +1136,8 @@ export default function InventoryScreen() {
           void handleShowBarcode(code);
         }}
       />
+
+      <DealerBillModal bill={activeDealerBill} onClose={() => setActiveDealerBill(null)} />
     </ErpScreen>
   );
 }

@@ -1,5 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
-import { USER_ROLES, type PublicWarrantyLookup } from '@batterypro/shared';
+import { USER_ROLES } from '@batterypro/shared';
 import { useFocusEffect } from 'expo-router';
 import { useCallback, useEffect, useState } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
@@ -14,10 +14,10 @@ import { SegmentedBar, formatCurrency, formatDate } from '@/components/Segmented
 import { SerialPicker, type PickableUnit } from '@/components/SerialPicker';
 import { StatusPill } from '@/components/StatusPill';
 import { useAuth } from '@/context/AuthContext';
-import { apiRequest, fetchPublicWarranty } from '@/services/api';
+import { apiRequest } from '@/services/api';
 import { ErpColors } from '@/theme/colors';
 
-type WarrantyTab = 'lookup' | 'warranties' | 'claims';
+type WarrantyTab = 'lookup' | 'warranties' | 'claims' | 'dealer_claims';
 
 interface WarrantyRecoveryCheck {
   unit: {
@@ -29,6 +29,12 @@ interface WarrantyRecoveryCheck {
     locationType: string;
     product: { name: string; capacityAh: number; voltage: number; company: { name: string } };
   };
+  dealerWarranty?: {
+    startDate: string;
+    endDate: string;
+    durationMonths: number;
+    isActive: boolean;
+  } | null;
   customer: {
     fullName: string;
     phone: string;
@@ -112,25 +118,105 @@ interface ClaimRow {
   claimedAt: string;
   batteryUnit: { serialNumber: string; product: { name: string } };
   replacementUnit?: { serialNumber: string; qrCodeId: string } | null;
+  dealerClaim?: { id: string; claimNumber: string; status: string } | null;
   customer: { fullName: string };
+}
+
+interface DealerWarrantyClaimRow {
+  id: string;
+  claimNumber: string;
+  status: string;
+  issueDescription: string;
+  resolutionNotes?: string | null;
+  claimedAt: string;
+  resolvedAt?: string | null;
+  dealer: { id: string; name: string; code: string; phone: string };
+  batteryUnit: {
+    serialNumber: string;
+    barcode?: string | null;
+    qrCodeId: string;
+    product: { name: string; company: { name: string } };
+    transferItem?: { transfer?: { transferNumber: string; transferredAt: string } | null } | null;
+  };
+  replacementUnit?: {
+    serialNumber: string;
+    barcode?: string | null;
+    qrCodeId: string;
+    dealerWarrantyEndDate?: string | null;
+  } | null;
+  customerClaim?: { id: string; claimNumber: string; issueDescription: string } | null;
+  ownerWarranty?: {
+    startDate: string;
+    endDate: string;
+    durationMonths: number;
+    daysRemaining?: number;
+    monthsRemaining?: number;
+    monthsOverdue?: number;
+    isActive: boolean;
+  } | null;
+}
+
+interface DealerOwnerWarrantyCheck {
+  unit: {
+    serialNumber: string;
+    barcode: string;
+    qrCodeId: string;
+    status: string;
+    product: { name: string; company: { name: string } };
+  };
+  dealer?: { id: string; name: string; code: string; phone: string } | null;
+  transfer?: { id: string; transferNumber: string; transferredAt: string } | null;
+  ownerWarranty: {
+    startDate: string;
+    endDate: string;
+    durationMonths: number;
+    daysRemaining?: number;
+    monthsRemaining?: number;
+    monthsOverdue?: number;
+    isActive: boolean;
+  } | null;
+  customerWarranty?: {
+    warrantyNumber: string;
+    status: string;
+    startDate: string;
+    endDate: string;
+    durationMonths: number;
+    invoiceNumber: string;
+  } | null;
+  decision: {
+    canApproveAndReplace: boolean;
+    message: string;
+  };
 }
 
 export default function WarrantyScreen() {
   const { token, user } = useAuth();
+  const isAdmin = user?.role === USER_ROLES.ADMIN;
   const isDealer = user?.role === USER_ROLES.DEALER;
 
   const [tab, setTab] = useState<WarrantyTab>('lookup');
-  const [scanCode, setScanCode] = useState('EXD55-2026-006');
-  const [scannerTarget, setScannerTarget] = useState<'lookup' | 'claim' | 'replace' | null>(null);
+  const [scanCode, setScanCode] = useState(() => (isDealer ? '' : 'EXD55-2026-006'));
+  const [scannerTarget, setScannerTarget] = useState<
+    'lookup' | 'claim' | 'replace' | 'dealer_claim' | 'dealer_replace' | 'dealer_check' | null
+  >(null);
   const [recoveryResult, setRecoveryResult] = useState<WarrantyRecoveryCheck | null>(null);
   const [warranties, setWarranties] = useState<WarrantyRow[]>([]);
   const [claims, setClaims] = useState<ClaimRow[]>([]);
+  const [dealerClaims, setDealerClaims] = useState<DealerWarrantyClaimRow[]>([]);
+  const [claimedUnitsForDealer, setClaimedUnitsForDealer] = useState<PickableUnit[]>([]);
   const [shopUnits, setShopUnits] = useState<PickableUnit[]>([]);
   const [claimSerial, setClaimSerial] = useState('');
   const [claimIssue, setClaimIssue] = useState('');
   const [selectedReplacement, setSelectedReplacement] = useState<string[]>([]);
   const [activeClaimForReplace, setActiveClaimForReplace] = useState<string | null>(null);
-  const [claimEligibility, setClaimEligibility] = useState<PublicWarrantyLookup | null>(null);
+  const [claimEligibility, setClaimEligibility] = useState<WarrantyRecoveryCheck | null>(null);
+  const [dealerClaimSerial, setDealerClaimSerial] = useState('');
+  const [dealerClaimIssue, setDealerClaimIssue] = useState('');
+  const [dealerClaimCustomerClaimId, setDealerClaimCustomerClaimId] = useState<string | null>(null);
+  const [activeDealerClaimForReplace, setActiveDealerClaimForReplace] = useState<string | null>(null);
+  const [selectedDealerReplacement, setSelectedDealerReplacement] = useState<string[]>([]);
+  const [dealerCheckCode, setDealerCheckCode] = useState('');
+  const [dealerCheckResult, setDealerCheckResult] = useState<DealerOwnerWarrantyCheck | null>(null);
   const [loading, setLoading] = useState(false);
   const [activeInvoice, setActiveInvoice] = useState<InvoiceDetail | null>(null);
   const [msg, setMsg] = useState<{ text: string; tone: 'success' | 'error' } | null>(null);
@@ -139,16 +225,29 @@ export default function WarrantyScreen() {
     if (!token) return;
     setLoading(true);
     try {
-      const [wList, cList, unitsList] = await Promise.all([
+      const [wList, cList, unitsList, dClaimList, claimedDealerUnits] = await Promise.all([
         apiRequest<WarrantyRow[]>('/api/warranties', { token }),
         apiRequest<ClaimRow[]>('/api/claims', { token }),
+        apiRequest<PickableUnit[]>(
+          `/api/units?status=${isDealer ? 'WITH_DEALER' : 'IN_SHOP_STOCK'}`,
+          { token },
+        ),
+        apiRequest<DealerWarrantyClaimRow[]>('/api/dealer-claims', { token }),
         isDealer
-          ? Promise.resolve([] as PickableUnit[])
-          : apiRequest<PickableUnit[]>('/api/units?status=IN_SHOP_STOCK', { token }),
+          ? apiRequest<PickableUnit[]>('/api/units?status=WARRANTY_CLAIMED', { token })
+          : Promise.resolve([] as PickableUnit[]),
       ]);
       setWarranties(wList);
       setClaims(cList);
       setShopUnits(unitsList);
+      setDealerClaims(dClaimList);
+      setClaimedUnitsForDealer(claimedDealerUnits);
+      if (isDealer) {
+        setScanCode((prev) => {
+          if (prev && prev !== 'EXD55-2026-006') return prev;
+          return wList[0]?.batteryUnit.serialNumber ?? '';
+        });
+      }
     } catch (err) {
       setMsg({
         text: err instanceof Error ? err.message : 'Failed to load warranties',
@@ -203,10 +302,13 @@ export default function WarrantyScreen() {
   }
 
   async function checkClaimEligibility(target = claimSerial) {
-    if (!target.trim()) return;
+    if (!token || !target.trim()) return;
     setMsg(null);
     try {
-      const data = await fetchPublicWarranty(target);
+      const data = await apiRequest<WarrantyRecoveryCheck>(
+        `/api/warranties/recovery/${encodeURIComponent(target.trim())}`,
+        { token },
+      );
       setClaimEligibility(data);
     } catch (err) {
       setClaimEligibility(null);
@@ -221,7 +323,9 @@ export default function WarrantyScreen() {
     if (!token) return;
     if (withReplacement && selectedReplacement.length === 0) {
       setMsg({
-        text: 'Select a replacement battery from Shop Stock before issuing replacement.',
+        text: isDealer
+          ? 'Select a replacement battery from your Dealer Stock before issuing replacement.'
+          : 'Select a replacement battery from Shop Stock before issuing replacement.',
         tone: 'error',
       });
       return;
@@ -292,6 +396,98 @@ export default function WarrantyScreen() {
     }
   }
 
+  async function handleFileDealerClaim() {
+    if (!token) return;
+    if (!dealerClaimSerial.trim() || !dealerClaimIssue.trim()) {
+      setMsg({
+        text: 'Enter/scan the defective battery barcode and issue description to claim from Owner.',
+        tone: 'error',
+      });
+      return;
+    }
+    try {
+      const created = await apiRequest<DealerWarrantyClaimRow>('/api/dealer-claims', {
+        method: 'POST',
+        token,
+        body: {
+          serialOrQr: dealerClaimSerial.trim(),
+          issueDescription: dealerClaimIssue.trim(),
+          customerClaimId: dealerClaimCustomerClaimId || undefined,
+        },
+      });
+      setDealerClaimSerial('');
+      setDealerClaimIssue('');
+      setDealerClaimCustomerClaimId(null);
+      setMsg({
+        text: `Dealer warranty claim ${created.claimNumber} sent to Owner/Company!`,
+        tone: 'success',
+      });
+      await loadData();
+    } catch (err) {
+      setMsg({
+        text: err instanceof Error ? err.message : 'Failed to submit claim to Owner',
+        tone: 'error',
+      });
+    }
+  }
+
+  async function handleResolveDealerClaim(
+    id: string,
+    status: 'APPROVED' | 'REJECTED' | 'REPLACED',
+    replacementSerial?: string,
+  ) {
+    if (!token) return;
+    try {
+      await apiRequest(`/api/dealer-claims/${id}`, {
+        method: 'PATCH',
+        token,
+        body: {
+          status,
+          replacementSerial,
+          resolutionNotes:
+            status === 'REPLACED'
+              ? `Owner issued replacement battery ${replacementSerial} to Dealer`
+              : `Marked ${status} by Owner`,
+        },
+      });
+      setActiveDealerClaimForReplace(null);
+      setSelectedDealerReplacement([]);
+      setMsg({
+        text:
+          status === 'REPLACED'
+            ? `Replacement battery ${replacementSerial} issued to Dealer & added to Dealer Stock!`
+            : `Dealer claim ${status.toLowerCase()}.`,
+        tone: 'success',
+      });
+      await loadData();
+    } catch (err) {
+      setMsg({
+        text: err instanceof Error ? err.message : 'Failed to resolve dealer claim',
+        tone: 'error',
+      });
+    }
+  }
+
+  async function handleCheckDealerOwnerWarranty(target = dealerCheckCode) {
+    if (!token || !target.trim()) return;
+    setMsg(null);
+    try {
+      const data = await apiRequest<DealerOwnerWarrantyCheck>(
+        `/api/dealer-claims/check/${encodeURIComponent(target.trim())}`,
+        { token },
+      );
+      setDealerCheckResult(data);
+    } catch (err) {
+      setDealerCheckResult(null);
+      setMsg({
+        text: err instanceof Error ? err.message : 'Battery not found for Owner-Dealer warranty check',
+        tone: 'error',
+      });
+    }
+  }
+
+  const pendingDealerClaimsCount = dealerClaims.filter((dc) => dc.status === 'PENDING').length;
+
   return (
     <ErpScreen refreshing={loading} onRefresh={() => void loadData()}>
       <SegmentedBar
@@ -301,6 +497,14 @@ export default function WarrantyScreen() {
           { value: 'lookup', label: 'Barcode Check' },
           { value: 'warranties', label: `Warranties (${warranties.length})` },
           { value: 'claims', label: `Claims (${claims.length})` },
+          {
+            value: 'dealer_claims',
+            label: isDealer
+              ? `Owner Claims (${dealerClaims.length})`
+              : pendingDealerClaimsCount > 0
+                ? `Dealer Claims (${pendingDealerClaimsCount} New)`
+                : `Dealer Claims (${dealerClaims.length})`,
+          },
         ]}
       />
 
@@ -352,24 +556,41 @@ export default function WarrantyScreen() {
               onPress={() => void handleLookup()}
             />
             <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
-              <ErpButton
-                title="Active Sample"
-                variant="outline"
-                style={styles.sampleBtn}
-                onPress={() => {
-                  setScanCode('EXD55-2026-006');
-                  void handleLookup('EXD55-2026-006');
-                }}
-              />
-              <ErpButton
-                title="Expired Sample"
-                variant="outline"
-                style={styles.sampleBtn}
-                onPress={() => {
-                  setScanCode('EXD55-2026-EXP1');
-                  void handleLookup('EXD55-2026-EXP1');
-                }}
-              />
+              {isDealer ? (
+                warranties.slice(0, 3).map((w) => (
+                  <ErpButton
+                    key={w.id}
+                    title={`${w.customer.fullName} • ${w.batteryUnit.serialNumber}`}
+                    variant="outline"
+                    style={styles.sampleBtn}
+                    onPress={() => {
+                      setScanCode(w.batteryUnit.serialNumber);
+                      void handleLookup(w.batteryUnit.serialNumber);
+                    }}
+                  />
+                ))
+              ) : (
+                <>
+                  <ErpButton
+                    title="Active Sample"
+                    variant="outline"
+                    style={styles.sampleBtn}
+                    onPress={() => {
+                      setScanCode('EXD55-2026-006');
+                      void handleLookup('EXD55-2026-006');
+                    }}
+                  />
+                  <ErpButton
+                    title="Expired Sample"
+                    variant="outline"
+                    style={styles.sampleBtn}
+                    onPress={() => {
+                      setScanCode('EXD55-2026-EXP1');
+                      void handleLookup('EXD55-2026-EXP1');
+                    }}
+                  />
+                </>
+              )}
             </View>
           </ErpCard>
 
@@ -437,6 +658,19 @@ export default function WarrantyScreen() {
                   </Text>
                 </View>
               </View>
+
+              {recoveryResult.dealerWarranty ? (
+                <View style={styles.replaceBox}>
+                  <Text style={styles.replaceTitle}>
+                    Owner → Dealer Wholesale Warranty ({recoveryResult.dealerWarranty.durationMonths} Months):{' '}
+                    {recoveryResult.dealerWarranty.isActive ? 'ACTIVE' : 'EXPIRED'}
+                  </Text>
+                  <Text style={styles.sub}>
+                    Started on Owner Transfer Bill ({formatDate(recoveryResult.dealerWarranty.startDate)}) →{' '}
+                    Valid until {formatDate(recoveryResult.dealerWarranty.endDate)}
+                  </Text>
+                </View>
+              ) : null}
 
               {recoveryResult.warranty?.isReplacementWarranty ? (
                 <View style={styles.replaceBox}>
@@ -508,25 +742,27 @@ export default function WarrantyScreen() {
                         {item.barcodes.join(', ')}
                       </Text>
                     ))}
-                    <ErpButton
-                      title={`Open Complete Bill (${recoveryResult.sale.invoiceNumber})`}
-                      icon="document-text-outline"
-                      variant="secondary"
-                      onPress={() =>
-                        void handleOpenFullBill(
-                          recoveryResult.sale?.invoiceId || recoveryResult.sale?.invoiceNumber || '',
-                        )
-                      }
-                    />
+                    {recoveryResult.customer.phone === 'Protected' ? (
+                      <Text style={styles.sub}>
+                        This battery was billed by Main Shop. Customer bill details are private to Main Shop.
+                      </Text>
+                    ) : (
+                      <ErpButton
+                        title={`Open Complete Bill (${recoveryResult.sale.invoiceNumber})`}
+                        icon="document-text-outline"
+                        variant="secondary"
+                        onPress={() =>
+                          void handleOpenFullBill(
+                            recoveryResult.sale?.invoiceId || recoveryResult.sale?.invoiceNumber || '',
+                          )
+                        }
+                      />
+                    )}
                   </View>
 
                   {recoveryResult.decision.canProvideWarranty ? (
                     <ErpButton
-                      title={
-                        isDealer
-                          ? 'File Warranty Claim'
-                          : 'Issue Replacement Battery / File Claim'
-                      }
+                      title="Issue Replacement Battery / File Claim"
                       icon="swap-horizontal-outline"
                       onPress={() => {
                         setClaimSerial(recoveryResult.unit.serialNumber);
@@ -568,10 +804,21 @@ export default function WarrantyScreen() {
                   {w.isReplacementWarranty ? ` • Carried from ${w.replacedFromSerial}` : ''}
                 </Text>
               </View>
-              <StatusPill
-                label={w.status}
-                tone={w.status === 'ACTIVE' ? 'success' : w.status === 'CLAIMED' ? 'info' : 'danger'}
-              />
+              <View style={{ alignItems: 'flex-end', gap: 6 }}>
+                <StatusPill
+                  label={w.status}
+                  tone={w.status === 'ACTIVE' ? 'success' : w.status === 'CLAIMED' ? 'info' : 'danger'}
+                />
+                {w.sale?.invoiceNumber ? (
+                  <ErpButton
+                    title="View Bill"
+                    icon="document-text-outline"
+                    variant="outline"
+                    style={styles.sampleBtn}
+                    onPress={() => void handleOpenFullBill(w.sale!.invoiceNumber)}
+                  />
+                ) : null}
+              </View>
             </View>
           ))}
         </ErpCard>
@@ -610,7 +857,7 @@ export default function WarrantyScreen() {
               <View
                 style={[
                   styles.eligibilityBox,
-                  claimEligibility.warranty?.isCurrentlyValid
+                  claimEligibility.decision.canProvideWarranty
                     ? styles.eligibilityValid
                     : styles.eligibilityBlocked,
                 ]}
@@ -619,18 +866,39 @@ export default function WarrantyScreen() {
                   style={[
                     styles.eligibilityText,
                     {
-                      color: claimEligibility.warranty?.isCurrentlyValid
+                      color: claimEligibility.decision.canProvideWarranty
                         ? ErpColors.successText
                         : ErpColors.dangerText,
                     },
                   ]}
                 >
-                  {!claimEligibility.warranty
-                    ? 'NOT ACTIVE: Not sold to a customer yet.'
-                    : claimEligibility.warranty.isCurrentlyValid
-                      ? `WARRANTY ACTIVE: ${claimEligibility.warranty.warrantyNumber} • ${claimEligibility.warranty.durationMonths} Months plan (${Math.max(0, Number((claimEligibility.warranty.daysRemaining / 30.4375).toFixed(1)))} Months left until ${formatDate(claimEligibility.warranty.endDate)}). Replacement battery allowed.`
-                      : `WARRANTY NOT ACTIVE (${claimEligibility.warranty.status}): ${claimEligibility.warranty.durationMonths} Months limit ended ${formatDate(claimEligibility.warranty.endDate)}. Replacement battery CANNOT be given.`}
+                  {claimEligibility.decision.message}
                 </Text>
+                {claimEligibility.customer && claimEligibility.sale && claimEligibility.warranty ? (
+                  <View style={{ marginTop: 8, gap: 4 }}>
+                    <Text style={styles.sub}>
+                      Buyer: {claimEligibility.customer.fullName} ({claimEligibility.customer.phone})
+                    </Text>
+                    <Text style={styles.sub}>
+                      Bill: {claimEligibility.sale.invoiceNumber} • Date: {formatDate(claimEligibility.sale.soldAt)} •{' '}
+                      Paid {formatCurrency(claimEligibility.sale.paidAmount)} /{' '}
+                      {formatCurrency(claimEligibility.sale.totalAmount)} ({claimEligibility.sale.paymentMethod})
+                    </Text>
+                    {claimEligibility.customer.phone !== 'Protected' ? (
+                      <ErpButton
+                        title={`Open Complete Bill (${claimEligibility.sale.invoiceNumber})`}
+                        icon="document-text-outline"
+                        variant="secondary"
+                        style={styles.sampleBtn}
+                        onPress={() =>
+                          void handleOpenFullBill(
+                            claimEligibility.sale?.invoiceId || claimEligibility.sale?.invoiceNumber || '',
+                          )
+                        }
+                      />
+                    ) : null}
+                  </View>
+                ) : null}
               </View>
             ) : null}
             <ErpInput
@@ -640,10 +908,12 @@ export default function WarrantyScreen() {
               placeholder="Battery not holding charge / dead cell"
             />
 
-            {!isDealer && claimEligibility?.warranty?.isCurrentlyValid ? (
+            {claimEligibility?.decision.canProvideWarranty ? (
               <View style={styles.replaceBox}>
                 <Text style={styles.replaceTitle}>
-                  Optional: Select Replacement Battery from Shop Stock
+                  {isDealer
+                    ? 'Optional: Select Replacement Battery from Your Dealer Stock'
+                    : 'Optional: Select Replacement Battery from Shop Stock'}
                 </Text>
                 <SerialPicker
                   units={shopUnits}
@@ -653,7 +923,11 @@ export default function WarrantyScreen() {
                   }
                   onScanPress={() => setScannerTarget('replace')}
                   priceMode="retail"
-                  emptyMessage="No shop batteries available for replacement."
+                  emptyMessage={
+                    isDealer
+                      ? 'No dealer stock batteries available for replacement.'
+                      : 'No shop batteries available for replacement.'
+                  }
                 />
               </View>
             ) : null}
@@ -665,24 +939,20 @@ export default function WarrantyScreen() {
                 variant="secondary"
                 style={{ flex: 1 }}
                 disabled={Boolean(
-                  claimEligibility &&
-                    (!claimEligibility.warranty || !claimEligibility.warranty.isCurrentlyValid),
+                  claimEligibility && !claimEligibility.decision.canProvideWarranty,
                 )}
                 onPress={() => void handleFileClaim(false)}
               />
-              {!isDealer ? (
-                <ErpButton
-                  title="Issue Replacement Battery"
-                  icon="swap-horizontal-outline"
-                  style={{ flex: 1 }}
-                  disabled={Boolean(
-                    (claimEligibility &&
-                      (!claimEligibility.warranty || !claimEligibility.warranty.isCurrentlyValid)) ||
-                      selectedReplacement.length === 0,
-                  )}
-                  onPress={() => void handleFileClaim(true)}
-                />
-              ) : null}
+              <ErpButton
+                title="Issue Replacement Battery"
+                icon="swap-horizontal-outline"
+                style={{ flex: 1 }}
+                disabled={Boolean(
+                  (claimEligibility && !claimEligibility.decision.canProvideWarranty) ||
+                    selectedReplacement.length === 0,
+                )}
+                onPress={() => void handleFileClaim(true)}
+              />
             </View>
           </ErpCard>
 
@@ -716,7 +986,25 @@ export default function WarrantyScreen() {
                     {c.replacementUnit.qrCodeId})
                   </Text>
                 ) : null}
-                {!isDealer && (c.status === 'PENDING' || c.status === 'APPROVED') ? (
+                {c.dealerClaim ? (
+                  <Text style={styles.sub}>
+                    Owner Warranty Claim: {c.dealerClaim.claimNumber} ({c.dealerClaim.status})
+                  </Text>
+                ) : isDealer ? (
+                  <ErpButton
+                    title="Claim Warranty from Owner / Company"
+                    icon="return-up-back-outline"
+                    variant="outline"
+                    style={styles.sampleBtn}
+                    onPress={() => {
+                      setDealerClaimSerial(c.batteryUnit.serialNumber);
+                      setDealerClaimIssue(c.issueDescription || 'Defective customer claim battery');
+                      setDealerClaimCustomerClaimId(c.id);
+                      setTab('dealer_claims');
+                    }}
+                  />
+                ) : null}
+                {c.status === 'PENDING' || c.status === 'APPROVED' ? (
                   <View style={{ gap: 8 }}>
                     <View style={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap' }}>
                       {c.status === 'PENDING' ? (
@@ -761,7 +1049,11 @@ export default function WarrantyScreen() {
                           }
                           onScanPress={() => setScannerTarget('replace')}
                           priceMode="retail"
-                          emptyMessage="No shop batteries available for replacement."
+                          emptyMessage={
+                            isDealer
+                              ? 'No dealer stock batteries available for replacement.'
+                              : 'No shop batteries available for replacement.'
+                          }
                         />
                         <ErpButton
                           title={
@@ -784,18 +1076,372 @@ export default function WarrantyScreen() {
         </>
       ) : null}
 
+      {tab === 'dealer_claims' ? (
+        <>
+          <ErpCard
+            title="Check Owner → Dealer Warranty (Replace / Reject Decision)"
+            subtitle="Owner-to-Dealer warranty starts on the Owner Transfer Bill date; Customer warranty starts separately on retail bill"
+            icon="shield-checkmark-outline"
+          >
+            <ErpButton
+              title="Scan Battery Barcode to Check Owner Warranty"
+              icon="scan-outline"
+              variant="secondary"
+              onPress={() => setScannerTarget('dealer_check')}
+            />
+            <ErpInput
+              label="Battery Barcode or Serial Number"
+              value={dealerCheckCode}
+              onChangeText={setDealerCheckCode}
+              autoCapitalize="characters"
+              placeholder="Scan or enter battery barcode..."
+            />
+            <ErpButton
+              title="Check Owner → Dealer Warranty Active / Expired"
+              icon="search-outline"
+              onPress={() => void handleCheckDealerOwnerWarranty()}
+            />
+
+            {dealerCheckResult ? (
+              <View style={{ gap: 8 }}>
+                <View
+                  style={[
+                    styles.decisionBanner,
+                    dealerCheckResult.decision.canApproveAndReplace
+                      ? styles.eligibilityValid
+                      : styles.eligibilityBlocked,
+                  ]}
+                >
+                  <Ionicons
+                    name={
+                      dealerCheckResult.decision.canApproveAndReplace
+                        ? 'checkmark-circle'
+                        : 'close-circle'
+                    }
+                    size={24}
+                    color={
+                      dealerCheckResult.decision.canApproveAndReplace
+                        ? ErpColors.successText
+                        : ErpColors.dangerText
+                    }
+                  />
+                  <View style={{ flex: 1 }}>
+                    <Text
+                      style={[
+                        styles.decisionTitle,
+                        {
+                          color: dealerCheckResult.decision.canApproveAndReplace
+                            ? ErpColors.successText
+                            : ErpColors.dangerText,
+                        },
+                      ]}
+                    >
+                      {dealerCheckResult.decision.canApproveAndReplace
+                        ? 'OWNER WARRANTY ACTIVE — APPROVE & REPLACE ALLOWED'
+                        : 'OWNER WARRANTY EXPIRED / NOT APPROVED — CANNOT REPLACE'}
+                    </Text>
+                    <Text
+                      style={[
+                        styles.eligibilityText,
+                        {
+                          color: dealerCheckResult.decision.canApproveAndReplace
+                            ? ErpColors.successText
+                            : ErpColors.dangerText,
+                        },
+                      ]}
+                    >
+                      {dealerCheckResult.decision.message}
+                    </Text>
+                  </View>
+                </View>
+
+                <View style={styles.replaceBox}>
+                  <Text style={styles.replaceTitle}>
+                    {dealerCheckResult.unit.product.name} • Barcode: {dealerCheckResult.unit.barcode}
+                  </Text>
+                  {dealerCheckResult.dealer ? (
+                    <Text style={styles.sub}>
+                      Dealer: {dealerCheckResult.dealer.name} ({dealerCheckResult.dealer.code})
+                    </Text>
+                  ) : null}
+                  {dealerCheckResult.transfer ? (
+                    <Text style={styles.sub}>
+                      Owner → Dealer Bill: {dealerCheckResult.transfer.transferNumber} (
+                      {formatDate(dealerCheckResult.transfer.transferredAt)})
+                    </Text>
+                  ) : null}
+                  {dealerCheckResult.customerWarranty ? (
+                    <Text style={styles.sub}>
+                      Dealer → Customer Warranty (Separate): {dealerCheckResult.customerWarranty.warrantyNumber}{' '}
+                      ({dealerCheckResult.customerWarranty.status}, Bill {dealerCheckResult.customerWarranty.invoiceNumber},{' '}
+                      {formatDate(dealerCheckResult.customerWarranty.startDate)} →{' '}
+                      {formatDate(dealerCheckResult.customerWarranty.endDate)})
+                    </Text>
+                  ) : null}
+                </View>
+              </View>
+            ) : null}
+          </ErpCard>
+
+          {isDealer ? (
+            <ErpCard
+              title="Claim Warranty from Owner / Company"
+              subtitle="Submit a defective battery (within your Owner-to-Dealer warranty) to get replacement stock from Owner"
+              icon="business-outline"
+            >
+              <ErpButton
+                title="Scan Defective Battery Barcode"
+                icon="scan-outline"
+                variant="secondary"
+                onPress={() => setScannerTarget('dealer_claim')}
+              />
+              {claimedUnitsForDealer.length > 0 ? (
+                <View style={{ gap: 6 }}>
+                  <Text style={styles.sub}>
+                    Quick-Pick Claimed Batteries in Your Hand ({claimedUnitsForDealer.length}):
+                  </Text>
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                    {claimedUnitsForDealer.slice(0, 6).map((u) => (
+                      <ErpButton
+                        key={u.id}
+                        title={`${u.barcode || u.serialNumber}`}
+                        variant={dealerClaimSerial === u.serialNumber ? 'primary' : 'outline'}
+                        style={styles.sampleBtn}
+                        onPress={() => setDealerClaimSerial(u.serialNumber)}
+                      />
+                    ))}
+                  </View>
+                </View>
+              ) : null}
+              <ErpInput
+                label="Defective Battery Barcode or Serial Number"
+                value={dealerClaimSerial}
+                onChangeText={setDealerClaimSerial}
+                autoCapitalize="characters"
+                placeholder="Scan or enter battery serial..."
+              />
+              <ErpInput
+                label="Defect / Claim Reason"
+                value={dealerClaimIssue}
+                onChangeText={setDealerClaimIssue}
+                placeholder="Customer returned dead cell / charging failure"
+              />
+              <ErpButton
+                title="Submit Claim to Owner / Company"
+                icon="paper-plane-outline"
+                onPress={() => void handleFileDealerClaim()}
+              />
+            </ErpCard>
+          ) : null}
+
+          <ErpCard
+            title={
+              isDealer
+                ? `My Warranty Claims to Owner (${dealerClaims.length})`
+                : `Dealer Warranty Claims Queue (${dealerClaims.length})`
+            }
+            subtitle={
+              isDealer
+                ? 'Tracks Owner-to-Dealer warranty status and replacement units sent by Owner'
+                : isAdmin
+                  ? 'Verify Dealer Owner-Warranty and issue replacement battery from Shop Stock'
+                  : 'View only — Only Owner (Admin) can approve or replace Dealer warranty claims'
+            }
+            icon="shield-outline"
+          >
+            {dealerClaims.length === 0 ? (
+              <Text style={styles.sub}>No dealer-to-owner warranty claims yet.</Text>
+            ) : (
+              dealerClaims.map((dc) => (
+                <View key={dc.id} style={styles.claimBox}>
+                  <View style={styles.rowTop}>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.rowTitle}>
+                        {dc.claimNumber} • {dc.batteryUnit.barcode || dc.batteryUnit.serialNumber}
+                      </Text>
+                      <Text style={styles.sub}>
+                        {dc.dealer.name} ({dc.dealer.code}) • {dc.batteryUnit.product.name} •{' '}
+                        {formatDate(dc.claimedAt)}
+                      </Text>
+                      {dc.batteryUnit.transferItem?.transfer ? (
+                        <Text style={styles.sub}>
+                          Owner Bill: {dc.batteryUnit.transferItem.transfer.transferNumber} (
+                          {formatDate(dc.batteryUnit.transferItem.transfer.transferredAt)})
+                        </Text>
+                      ) : null}
+                      {dc.ownerWarranty ? (
+                        <View
+                          style={[
+                            styles.eligibilityBox,
+                            dc.ownerWarranty.isActive
+                              ? styles.eligibilityValid
+                              : styles.eligibilityBlocked,
+                            { marginTop: 4 },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.eligibilityText,
+                              {
+                                color: dc.ownerWarranty.isActive
+                                  ? ErpColors.successText
+                                  : ErpColors.dangerText,
+                              },
+                            ]}
+                          >
+                            {dc.ownerWarranty.isActive
+                              ? `OWNER WARRANTY ACTIVE (${dc.ownerWarranty.durationMonths}m until ${formatDate(dc.ownerWarranty.endDate)}) — Replace Allowed`
+                              : `OWNER WARRANTY EXPIRED (${formatDate(dc.ownerWarranty.endDate)}) — Warranty Approve Nahi Hogi`}
+                          </Text>
+                        </View>
+                      ) : (
+                        <View style={[styles.eligibilityBox, styles.eligibilityBlocked, { marginTop: 4 }]}>
+                          <Text style={[styles.eligibilityText, { color: ErpColors.dangerText }]}>
+                            No Owner-to-Dealer warranty record — Cannot Approve
+                          </Text>
+                        </View>
+                      )}
+                      {dc.customerClaim ? (
+                        <Text style={styles.sub}>
+                          Linked Customer Claim: {dc.customerClaim.claimNumber}
+                        </Text>
+                      ) : null}
+                    </View>
+                    <StatusPill
+                      label={dc.status}
+                      tone={
+                        dc.status === 'PENDING'
+                          ? 'warning'
+                          : dc.status === 'REJECTED'
+                            ? 'danger'
+                            : 'success'
+                      }
+                    />
+                  </View>
+
+                  <Text style={styles.sub}>{dc.issueDescription}</Text>
+
+                  {dc.replacementUnit ? (
+                    <Text style={styles.replacedTag}>
+                      Owner Sent Replacement: {dc.replacementUnit.barcode || dc.replacementUnit.serialNumber}{' '}
+                      ({dc.replacementUnit.qrCodeId})
+                      {dc.replacementUnit.dealerWarrantyEndDate
+                        ? ` • Warranty until ${formatDate(dc.replacementUnit.dealerWarrantyEndDate)}`
+                        : ''}
+                    </Text>
+                  ) : null}
+
+                  {isAdmin && (dc.status === 'PENDING' || dc.status === 'APPROVED') ? (
+                    <View style={{ gap: 8 }}>
+                      <View style={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap' }}>
+                        {dc.ownerWarranty?.isActive && dc.status === 'PENDING' ? (
+                          <ErpButton
+                            title="Approve"
+                            icon="checkmark-circle-outline"
+                            variant="secondary"
+                            style={{ flex: 1, paddingVertical: 8 }}
+                            onPress={() => void handleResolveDealerClaim(dc.id, 'APPROVED')}
+                          />
+                        ) : null}
+                        {dc.ownerWarranty?.isActive ? (
+                          <ErpButton
+                            title={
+                              activeDealerClaimForReplace === dc.id
+                                ? 'Cancel Replace'
+                                : 'Send Replacement to Dealer'
+                            }
+                            icon="swap-horizontal-outline"
+                            style={{ flex: 1, paddingVertical: 8 }}
+                            onPress={() =>
+                              setActiveDealerClaimForReplace((prev) =>
+                                prev === dc.id ? null : dc.id,
+                              )
+                            }
+                          />
+                        ) : null}
+                        {dc.status === 'PENDING' ? (
+                          <ErpButton
+                            title="Reject"
+                            icon="close-circle-outline"
+                            variant="outline"
+                            style={{ paddingVertical: 8 }}
+                            onPress={() => void handleResolveDealerClaim(dc.id, 'REJECTED')}
+                          />
+                        ) : null}
+                      </View>
+
+                      {activeDealerClaimForReplace === dc.id ? (
+                        <View style={styles.replaceBox}>
+                          <SerialPicker
+                            units={shopUnits}
+                            selectedSerials={selectedDealerReplacement}
+                            onToggleSerial={(sn) =>
+                              setSelectedDealerReplacement((prev) =>
+                                prev.includes(sn) ? [] : [sn],
+                              )
+                            }
+                            onScanPress={() => setScannerTarget('dealer_replace')}
+                            priceMode="wholesale"
+                            emptyMessage="No shop stock batteries available to send as replacement."
+                          />
+                          <ErpButton
+                            title={
+                              selectedDealerReplacement[0]
+                                ? `Confirm Send ${selectedDealerReplacement[0]} to Dealer`
+                                : 'Select a Shop Battery Above'
+                            }
+                            disabled={selectedDealerReplacement.length === 0}
+                            onPress={() =>
+                              void handleResolveDealerClaim(
+                                dc.id,
+                                'REPLACED',
+                                selectedDealerReplacement[0],
+                              )
+                            }
+                          />
+                        </View>
+                      ) : null}
+                    </View>
+                  ) : null}
+                </View>
+              ))
+            )}
+          </ErpCard>
+        </>
+      ) : null}
+
       <QrScannerModal
         visible={scannerTarget !== null}
         title={
-          scannerTarget === 'replace'
+          scannerTarget === 'replace' || scannerTarget === 'dealer_replace'
             ? 'Scan Replacement Battery QR'
-            : scannerTarget === 'claim'
+            : scannerTarget === 'claim' || scannerTarget === 'dealer_claim'
               ? 'Scan Defective Battery QR'
               : 'Scan Battery QR for Warranty Check'
         }
         onClose={() => setScannerTarget(null)}
         onScanned={(scannedCode) => {
-          if (scannerTarget === 'replace') {
+          if (scannerTarget === 'dealer_check') {
+            setDealerCheckCode(scannedCode);
+            void handleCheckDealerOwnerWarranty(scannedCode);
+          } else if (scannerTarget === 'dealer_replace') {
+            const match = shopUnits.find(
+              (u) =>
+                (u.barcode && u.barcode.toUpperCase() === scannedCode.toUpperCase()) ||
+                u.serialNumber.toUpperCase() === scannedCode.toUpperCase() ||
+                u.qrCodeId.toUpperCase() === scannedCode.toUpperCase(),
+            );
+            if (match) {
+              setSelectedDealerReplacement([match.serialNumber]);
+            } else {
+              setMsg({
+                text: `Scanned battery "${scannedCode}" is not available in Shop Stock.`,
+                tone: 'error',
+              });
+            }
+          } else if (scannerTarget === 'dealer_claim') {
+            setDealerClaimSerial(scannedCode);
+          } else if (scannerTarget === 'replace') {
             const match = shopUnits.find(
               (u) =>
                 (u.barcode && u.barcode.toUpperCase() === scannedCode.toUpperCase()) ||
@@ -806,7 +1452,7 @@ export default function WarrantyScreen() {
               setSelectedReplacement([match.serialNumber]);
             } else {
               setMsg({
-                text: `Scanned battery "${scannedCode}" is not in Shop Stock for replacement.`,
+                text: `Scanned battery "${scannedCode}" is not available in ${isDealer ? 'Dealer' : 'Shop'} Stock for replacement.`,
                 tone: 'error',
               });
             }

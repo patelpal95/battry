@@ -64,7 +64,8 @@ export function SerialPicker({
         <View style={styles.grid}>
           {units.map((unit) => {
             const active = selectedSerials.includes(unit.serialNumber);
-            const assignedBarcode = unitBarcodes?.[unit.serialNumber] || unit.barcode;
+            const assignedBarcode =
+              unitBarcodes?.[unit.serialNumber] || unit.barcode || unit.serialNumber;
             const unitPrice =
               priceMode === 'retail'
                 ? unit.product.retailPrice

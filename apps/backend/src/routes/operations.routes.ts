@@ -1,4 +1,4 @@
-import { PaymentDirection, PaymentMethod, SaleChannel } from '@prisma/client';
+import { PaymentDirection, PaymentMethod, Prisma, SaleChannel } from '@prisma/client';
 import { Router } from 'express';
 import { USER_ROLES } from '@batterypro/shared';
 import { prisma } from '../lib/prisma';
@@ -13,11 +13,142 @@ import {
   asyncHandler,
   buildInvoiceUnitBarcodes,
   buildRequestOrigin,
+  generateBarcodeDataUrl,
   generateDocNumber,
   generatePermanentQrId,
 } from '../utils/codes';
 
 const operationsRouter = Router();
+
+function getDealerCustomerScope(dealerId: string): Prisma.CustomerWhereInput {
+  return {
+    OR: [
+      { createdByDealerId: dealerId },
+      { sales: { some: { dealerId } } },
+    ],
+  };
+}
+
+function buildCustomerCountInclude(dealerId?: string) {
+  return dealerId
+    ? {
+        select: {
+          sales: { where: { dealerId } },
+          warranties: { where: { sale: { dealerId } } },
+        },
+      }
+    : { select: { sales: true, warranties: true } };
+}
+
+function buildCustomerSearchWhere(q: string, dealerId?: string): Prisma.CustomerWhereInput | undefined {
+  if (!q) return undefined;
+  return {
+    OR: [
+      { fullName: { contains: q, mode: 'insensitive' } },
+      { phone: { contains: q, mode: 'insensitive' } },
+      {
+        warranties: {
+          some: {
+            ...(dealerId ? { sale: { dealerId } } : {}),
+            batteryUnit: {
+              OR: [
+                { barcode: { contains: q, mode: 'insensitive' } },
+                { serialNumber: { contains: q, mode: 'insensitive' } },
+              ],
+            },
+          },
+        },
+      },
+    ],
+  };
+}
+
+async function upsertCustomerForActor(
+  db: Prisma.TransactionClient | typeof prisma,
+  user: NonNullable<AuthenticatedRequest['user']>,
+  rawInput: Record<string, unknown>,
+  rejectUnownedDealerConflict: boolean,
+) {
+  const fullName = String(rawInput.fullName ?? '').trim();
+  const phone = String(rawInput.phone ?? '').trim();
+  if (!fullName || !phone) {
+    throw new HttpError(400, 'Customer fullName and phone are required');
+  }
+
+  const email = rawInput.email ? String(rawInput.email).trim() : undefined;
+  const address = rawInput.address ? String(rawInput.address).trim() : undefined;
+  const vehicleNumber = rawInput.vehicleNumber
+    ? String(rawInput.vehicleNumber).trim().toUpperCase()
+    : undefined;
+  const dealerId = user.role === USER_ROLES.DEALER ? user.dealerId ?? undefined : undefined;
+
+  if (user.role === USER_ROLES.DEALER && !dealerId) {
+    throw new HttpError(403, 'Dealer account is not linked to a dealer record');
+  }
+
+  if (dealerId) {
+    const existing = await db.customer.findUnique({
+      where: { phone },
+      include: { sales: { select: { dealerId: true } } },
+    });
+
+    if (existing) {
+      const ownsCustomer =
+        existing.createdByDealerId === dealerId ||
+        existing.sales.some((s) => s.dealerId === dealerId);
+      if (!ownsCustomer) {
+        if (rejectUnownedDealerConflict) {
+          throw new HttpError(
+            409,
+            'This phone number already belongs to another shop or dealer customer record.',
+          );
+        }
+        return existing;
+      }
+
+      return db.customer.update({
+        where: { id: existing.id },
+        data: {
+          fullName,
+          ...(email !== undefined ? { email } : {}),
+          ...(address !== undefined ? { address } : {}),
+          ...(vehicleNumber !== undefined ? { vehicleNumber } : {}),
+        },
+        include: { _count: buildCustomerCountInclude(dealerId) },
+      });
+    }
+
+    return db.customer.create({
+      data: {
+        fullName,
+        phone,
+        email: email ?? null,
+        address: address ?? null,
+        vehicleNumber: vehicleNumber ?? null,
+        createdByDealerId: dealerId,
+      },
+      include: { _count: buildCustomerCountInclude(dealerId) },
+    });
+  }
+
+  return db.customer.upsert({
+    where: { phone },
+    update: {
+      fullName,
+      ...(email !== undefined ? { email } : {}),
+      ...(address !== undefined ? { address } : {}),
+      ...(vehicleNumber !== undefined ? { vehicleNumber } : {}),
+    },
+    create: {
+      fullName,
+      phone,
+      email: email ?? null,
+      address: address ?? null,
+      vehicleNumber: vehicleNumber ?? null,
+    },
+    include: { _count: buildCustomerCountInclude() },
+  });
+}
 
 // Suppliers
 operationsRouter.get(
@@ -394,6 +525,182 @@ operationsRouter.get(
   }),
 );
 
+const DEALER_BILL_UNIT_SELECT = {
+  id: true,
+  serialNumber: true,
+  barcode: true,
+  qrCodeId: true,
+  status: true,
+  dealerWarrantyMonths: true,
+  dealerWarrantyStartDate: true,
+  dealerWarrantyEndDate: true,
+} as const;
+
+async function attachBarcodesToDealerTransfer<
+  T extends {
+    items: Array<{
+      units: Array<{ serialNumber: string; barcode?: string | null }>;
+    }>;
+  },
+>(transfer: T): Promise<T> {
+  const itemsWithBarcodes = await Promise.all(
+    transfer.items.map(async (item) => ({
+      ...item,
+      units: await Promise.all(
+        item.units.map(async (u) => {
+          const code = (u.barcode || u.serialNumber).trim();
+          return {
+            ...u,
+            barcode: code,
+            barcodeDataUrl: await generateBarcodeDataUrl(code),
+          };
+        }),
+      ),
+    })),
+  );
+  return { ...transfer, items: itemsWithBarcodes };
+}
+
+async function executeDealerTransferInTx(
+  tx: Prisma.TransactionClient,
+  params: {
+    dealerId: string;
+    createdById: string;
+    units: Array<{
+      id: string;
+      serialNumber: string;
+      barcode?: string | null;
+      warrantyMonths?: number | null;
+      status: string;
+      locationType: string;
+      productId: string;
+      product: {
+        id: string;
+        name: string;
+        shopStockQty: number;
+        wholesalePrice: Prisma.Decimal;
+        warrantyMonths: number;
+      };
+    }>;
+    notes: string | null;
+    unitPriceOverrides?: Map<string, number>;
+  },
+) {
+  const dealer = await tx.dealer.findUnique({ where: { id: params.dealerId } });
+  if (!dealer) {
+    throw new HttpError(404, 'Dealer not found');
+  }
+
+  for (const unit of params.units) {
+    if (unit.status !== 'IN_SHOP_STOCK' || unit.locationType !== 'SHOP') {
+      throw new HttpError(
+        400,
+        `Unit ${unit.serialNumber} is not available in shop stock (current status: ${unit.status})`,
+      );
+    }
+  }
+
+  const grouped = new Map<string, typeof params.units>();
+  for (const unit of params.units) {
+    const list = grouped.get(unit.productId) ?? [];
+    list.push(unit);
+    grouped.set(unit.productId, list);
+  }
+
+  let totalAmount = 0;
+  for (const [productId, groupUnits] of grouped.entries()) {
+    const product = groupUnits[0].product;
+    if (product.shopStockQty < groupUnits.length) {
+      throw new HttpError(
+        400,
+        `Insufficient shop stock for ${product.name}. Available: ${product.shopStockQty}, requested: ${groupUnits.length}`,
+      );
+    }
+    const unitPrice =
+      params.unitPriceOverrides?.get(productId) ?? Number(product.wholesalePrice);
+    totalAmount += unitPrice * groupUnits.length;
+  }
+
+  const createdTransfer = await tx.dealerTransfer.create({
+    data: {
+      transferNumber: generateDocNumber('TRF'),
+      dealerId: params.dealerId,
+      createdById: params.createdById,
+      totalAmount,
+      notes: params.notes,
+    },
+  });
+
+  const transferDate = new Date();
+  for (const [productId, groupUnits] of grouped.entries()) {
+    const unitPrice =
+      params.unitPriceOverrides?.get(productId) ?? Number(groupUnits[0].product.wholesalePrice);
+    const qty = groupUnits.length;
+
+    const transferItem = await tx.dealerTransferItem.create({
+      data: {
+        transferId: createdTransfer.id,
+        productId,
+        quantity: qty,
+        unitPrice,
+        lineTotal: unitPrice * qty,
+      },
+    });
+
+    for (const u of groupUnits) {
+      const dealerWMonths = u.warrantyMonths ?? u.product.warrantyMonths;
+      const dealerWEnd = addMonths(transferDate, dealerWMonths);
+      await tx.batteryUnit.update({
+        where: { id: u.id },
+        data: {
+          status: 'WITH_DEALER',
+          locationType: 'DEALER',
+          dealerId: params.dealerId,
+          barcode: u.barcode || u.serialNumber,
+          transferItemId: transferItem.id,
+          transferredToDealerAt: transferDate,
+          dealerWarrantyMonths: dealerWMonths,
+          dealerWarrantyStartDate: transferDate,
+          dealerWarrantyEndDate: dealerWEnd,
+        },
+      });
+    }
+
+    await tx.batteryProduct.update({
+      where: { id: productId },
+      data: { shopStockQty: { decrement: qty } },
+    });
+
+    await tx.dealerStock.upsert({
+      where: { dealerId_productId: { dealerId: params.dealerId, productId } },
+      update: { quantity: { increment: qty } },
+      create: { dealerId: params.dealerId, productId, quantity: qty },
+    });
+  }
+
+  await tx.dealer.update({
+    where: { id: params.dealerId },
+    data: { outstandingBalance: { increment: totalAmount } },
+  });
+
+  return tx.dealerTransfer.findUnique({
+    where: { id: createdTransfer.id },
+    include: {
+      dealer: true,
+      createdBy: { select: { id: true, fullName: true } },
+      stockRequest: { select: { id: true, requestNumber: true, requestedAt: true } },
+      items: {
+        include: {
+          product: { include: { company: true } },
+          units: {
+            select: DEALER_BILL_UNIT_SELECT,
+          },
+        },
+      },
+    },
+  });
+}
+
 operationsRouter.post(
   '/dealers/:id/transfers',
   authenticateToken,
@@ -403,28 +710,6 @@ operationsRouter.post(
     const serialNumbers: string[] = Array.isArray(req.body?.serialNumbers)
       ? req.body.serialNumbers.map((s: unknown) => String(s).trim()).filter(Boolean)
       : [];
-    const rawUnitBarcodes =
-      req.body?.unitBarcodes && typeof req.body.unitBarcodes === 'object'
-        ? (req.body.unitBarcodes as Record<string, unknown>)
-        : {};
-    const unitBarcodesMap = new Map<string, string>();
-    for (const [key, val] of Object.entries(rawUnitBarcodes)) {
-      const cleanBarcode = String(val ?? '').trim();
-      if (cleanBarcode) {
-        unitBarcodesMap.set(key.trim().toUpperCase(), cleanBarcode);
-      }
-    }
-    const rawUnitPhotos =
-      req.body?.unitBarcodePhotos && typeof req.body.unitBarcodePhotos === 'object'
-        ? (req.body.unitBarcodePhotos as Record<string, unknown>)
-        : {};
-    const unitBarcodePhotosMap = new Map<string, string>();
-    for (const [key, val] of Object.entries(rawUnitPhotos)) {
-      const photo = typeof val === 'string' ? val.trim() : '';
-      if (photo && photo.length <= 2_500_000) {
-        unitBarcodePhotosMap.set(key.trim().toUpperCase(), photo);
-      }
-    }
     const notes = req.body?.notes ? String(req.body.notes).trim() : null;
 
     if (serialNumbers.length === 0) {
@@ -432,11 +717,6 @@ operationsRouter.post(
     }
 
     const transfer = await prisma.$transaction(async (tx) => {
-      const dealer = await tx.dealer.findUnique({ where: { id: dealerId } });
-      if (!dealer) {
-        throw new HttpError(404, 'Dealer not found');
-      }
-
       const units = await tx.batteryUnit.findMany({
         where: { serialNumber: { in: serialNumbers } },
         include: { product: true },
@@ -446,98 +726,374 @@ operationsRouter.post(
         throw new HttpError(404, 'One or more serial numbers were not found');
       }
 
-      for (const unit of units) {
-        if (unit.status !== 'IN_SHOP_STOCK' || unit.locationType !== 'SHOP') {
-          throw new HttpError(
-            400,
-            `Unit ${unit.serialNumber} is not available in shop stock (current status: ${unit.status})`,
-          );
-        }
-      }
-
-      // Group units by productId
-      const grouped = new Map<string, typeof units>();
-      for (const unit of units) {
-        const list = grouped.get(unit.productId) ?? [];
-        list.push(unit);
-        grouped.set(unit.productId, list);
-      }
-
-      let totalAmount = 0;
-      for (const [productId, groupUnits] of grouped.entries()) {
-        const product = groupUnits[0].product;
-        if (product.shopStockQty < groupUnits.length) {
-          throw new HttpError(
-            400,
-            `Insufficient shop stock for ${product.name}. Available: ${product.shopStockQty}, requested: ${groupUnits.length}`,
-          );
-        }
-        totalAmount += Number(product.wholesalePrice) * groupUnits.length;
-        void productId;
-      }
-
-      const createdTransfer = await tx.dealerTransfer.create({
-        data: {
-          transferNumber: generateDocNumber('TRF'),
-          dealerId,
-          createdById: req.user!.userId,
-          totalAmount,
-          notes,
-        },
-      });
-
-      for (const [productId, groupUnits] of grouped.entries()) {
-        const unitPrice = Number(groupUnits[0].product.wholesalePrice);
-        const qty = groupUnits.length;
-
-        const transferItem = await tx.dealerTransferItem.create({
-          data: {
-            transferId: createdTransfer.id,
-            productId,
-            quantity: qty,
-            unitPrice,
-            lineTotal: unitPrice * qty,
-          },
-        });
-
-        await tx.batteryUnit.updateMany({
-          where: { id: { in: groupUnits.map((u) => u.id) } },
-          data: {
-            status: 'WITH_DEALER',
-            locationType: 'DEALER',
-            dealerId,
-            transferItemId: transferItem.id,
-            transferredToDealerAt: new Date(),
-          },
-        });
-
-        await tx.batteryProduct.update({
-          where: { id: productId },
-          data: { shopStockQty: { decrement: qty } },
-        });
-
-        await tx.dealerStock.upsert({
-          where: { dealerId_productId: { dealerId, productId } },
-          update: { quantity: { increment: qty } },
-          create: { dealerId, productId, quantity: qty },
-        });
-      }
-
-      await tx.dealer.update({
-        where: { id: dealerId },
-        data: { outstandingBalance: { increment: totalAmount } },
-      });
-
-      return tx.dealerTransfer.findUnique({
-        where: { id: createdTransfer.id },
-        include: {
-          dealer: true,
-          items: { include: { product: true, units: true } },
-        },
+      return executeDealerTransferInTx(tx, {
+        dealerId,
+        createdById: req.user!.userId,
+        units,
+        notes,
       });
     });
 
-    res.status(201).json({ success: true, data: transfer });
+    res.status(201).json({
+      success: true,
+      data: transfer ? await attachBarcodesToDealerTransfer(transfer) : transfer,
+    });
+  }),
+);
+
+// Dealer Stock Purchase Requests -> Owner Approval -> Auto Transfer & Dealer Bill
+operationsRouter.get(
+  '/dealer-stock-requests',
+  authenticateToken,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    if (user.role === USER_ROLES.DEALER && !user.dealerId) {
+      res.json({ success: true, data: [] });
+      return;
+    }
+    const statusFilter = req.query.status ? String(req.query.status).toUpperCase() : '';
+    const where: Prisma.DealerStockRequestWhereInput = {};
+    if (user.role === USER_ROLES.DEALER && user.dealerId) {
+      where.dealerId = user.dealerId;
+    }
+    if (['PENDING', 'APPROVED', 'REJECTED'].includes(statusFilter)) {
+      where.status = statusFilter as 'PENDING' | 'APPROVED' | 'REJECTED';
+    }
+
+    const requests = await prisma.dealerStockRequest.findMany({
+      where,
+      orderBy: { requestedAt: 'desc' },
+      take: 100,
+      include: {
+        dealer: { select: { id: true, name: true, code: true, phone: true } },
+        requestedBy: { select: { id: true, fullName: true } },
+        reviewedBy: { select: { id: true, fullName: true } },
+        items: {
+          include: {
+            product: { include: { company: true } },
+          },
+        },
+        transfer: {
+          include: {
+            dealer: { select: { id: true, name: true, code: true, phone: true } },
+            items: {
+              include: {
+                product: { include: { company: true } },
+                units: {
+                  select: DEALER_BILL_UNIT_SELECT,
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+
+    const enrichedRequests = await Promise.all(
+      requests.map(async (reqRow) => ({
+        ...reqRow,
+        transfer: reqRow.transfer ? await attachBarcodesToDealerTransfer(reqRow.transfer) : null,
+      })),
+    );
+
+    res.json({ success: true, data: enrichedRequests });
+  }),
+);
+
+operationsRouter.post(
+  '/dealer-stock-requests',
+  authenticateToken,
+  requireRole(USER_ROLES.DEALER, USER_ROLES.ADMIN),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const dealerId =
+      user.role === USER_ROLES.DEALER
+        ? user.dealerId
+        : req.body?.dealerId
+          ? String(req.body.dealerId).trim()
+          : '';
+    if (!dealerId) {
+      throw new HttpError(400, 'Dealer account is required to place a stock request');
+    }
+
+    const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+    if (rawItems.length === 0) {
+      throw new HttpError(400, 'Select at least one battery model and quantity to request');
+    }
+
+    const qtyByProduct = new Map<string, number>();
+    for (const raw of rawItems) {
+      const productId = String(raw?.productId ?? '').trim();
+      const quantity = Number(raw?.quantity ?? 0);
+      if (!productId || !Number.isInteger(quantity) || quantity <= 0) {
+        throw new HttpError(400, 'Every requested battery must have a positive whole quantity');
+      }
+      qtyByProduct.set(productId, (qtyByProduct.get(productId) ?? 0) + quantity);
+    }
+
+    const productIds = Array.from(qtyByProduct.keys());
+    const products = await prisma.batteryProduct.findMany({
+      where: { id: { in: productIds } },
+    });
+    if (products.length !== productIds.length) {
+      throw new HttpError(404, 'One or more requested battery models were not found');
+    }
+    const productMap = new Map(products.map((p) => [p.id, p]));
+    const notes = req.body?.notes ? String(req.body.notes).trim() : null;
+
+    const created = await prisma.dealerStockRequest.create({
+      data: {
+        requestNumber: generateDocNumber('REQ'),
+        dealerId,
+        requestedById: user.userId,
+        notes,
+        items: {
+          create: productIds.map((productId) => {
+            const prod = productMap.get(productId)!;
+            const quantity = qtyByProduct.get(productId)!;
+            const unitPrice = Number(prod.wholesalePrice);
+            return {
+              productId,
+              requestedQuantity: quantity,
+              quantity,
+              unitPrice,
+              lineTotal: unitPrice * quantity,
+            };
+          }),
+        },
+      },
+      include: {
+        dealer: { select: { id: true, name: true, code: true, phone: true } },
+        items: { include: { product: { include: { company: true } } } },
+      },
+    });
+
+    res.status(201).json({ success: true, data: created });
+  }),
+);
+
+operationsRouter.patch(
+  '/dealer-stock-requests/:id/approve',
+  authenticateToken,
+  requireRole(USER_ROLES.ADMIN),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const requestId = String(req.params.id);
+    const reviewNotes = req.body?.reviewNotes ? String(req.body.reviewNotes).trim() : null;
+    const rawOverrides = Array.isArray(req.body?.items) ? req.body.items : null;
+
+    const overridesByKey = new Map<string, { quantity?: number; unitPrice?: number }>();
+    if (rawOverrides) {
+      for (const raw of rawOverrides) {
+        const key = String(raw?.itemId || raw?.productId || '').trim();
+        if (!key) continue;
+        const parsedQty =
+          raw?.quantity !== undefined ? Number(raw.quantity) : undefined;
+        if (
+          parsedQty !== undefined &&
+          (!Number.isInteger(parsedQty) || parsedQty < 0)
+        ) {
+          throw new HttpError(400, 'Approved quantity must be 0 or a positive whole number');
+        }
+        const parsedPrice =
+          raw?.unitPrice !== undefined ? Number(raw.unitPrice) : undefined;
+        if (parsedPrice !== undefined && (Number.isNaN(parsedPrice) || parsedPrice < 0)) {
+          throw new HttpError(400, 'Unit price must be zero or positive');
+        }
+        overridesByKey.set(key, { quantity: parsedQty, unitPrice: parsedPrice });
+      }
+    }
+
+    const approved = await prisma.$transaction(async (tx) => {
+      const stockReq = await tx.dealerStockRequest.findUnique({
+        where: { id: requestId },
+        include: {
+          dealer: true,
+          items: { include: { product: true } },
+        },
+      });
+      if (!stockReq) {
+        throw new HttpError(404, 'Dealer stock request not found');
+      }
+      if (stockReq.status !== 'PENDING') {
+        throw new HttpError(400, `Stock request ${stockReq.requestNumber} is already ${stockReq.status}`);
+      }
+
+      const allocatedUnits = [];
+      const unitPriceOverrides = new Map<string, number>();
+
+      for (const item of stockReq.items) {
+        const override = overridesByKey.get(item.id) ?? overridesByKey.get(item.productId);
+        const approvedQty = override?.quantity !== undefined ? override.quantity : item.quantity;
+        const finalUnitPrice =
+          override?.unitPrice !== undefined ? override.unitPrice : Number(item.unitPrice);
+        const requestedQty = item.requestedQuantity ?? item.quantity;
+
+        if (approvedQty > item.product.shopStockQty) {
+          throw new HttpError(
+            400,
+            `Insufficient shop stock for ${item.product.name}. Shop has ${item.product.shopStockQty}, tried to approve ${approvedQty}.`,
+          );
+        }
+
+        await tx.dealerStockRequestItem.update({
+          where: { id: item.id },
+          data: {
+            requestedQuantity: requestedQty,
+            quantity: approvedQty,
+            unitPrice: finalUnitPrice,
+            lineTotal: finalUnitPrice * approvedQty,
+          },
+        });
+
+        if (approvedQty > 0) {
+          unitPriceOverrides.set(item.productId, finalUnitPrice);
+          const units = await tx.batteryUnit.findMany({
+            where: {
+              productId: item.productId,
+              status: 'IN_SHOP_STOCK',
+              locationType: 'SHOP',
+            },
+            orderBy: { createdAt: 'asc' },
+            take: approvedQty,
+            include: { product: true },
+          });
+          if (units.length < approvedQty) {
+            throw new HttpError(
+              400,
+              `Only ${units.length} available unit(s) in shop stock for ${item.product.name} (approved ${approvedQty}).`,
+            );
+          }
+          allocatedUnits.push(...units);
+        }
+      }
+
+      if (allocatedUnits.length === 0) {
+        throw new HttpError(
+          400,
+          'At least 1 battery must be approved to generate a bill. Use Reject if sending 0 units.',
+        );
+      }
+
+      const transfer = await executeDealerTransferInTx(tx, {
+        dealerId: stockReq.dealerId,
+        createdById: req.user!.userId,
+        units: allocatedUnits,
+        notes: reviewNotes || stockReq.notes || `Approved request ${stockReq.requestNumber}`,
+        unitPriceOverrides,
+      });
+
+      const updatedReq = await tx.dealerStockRequest.update({
+        where: { id: stockReq.id },
+        data: {
+          status: 'APPROVED',
+          reviewedById: req.user!.userId,
+          reviewedAt: new Date(),
+          reviewNotes,
+          transferId: transfer!.id,
+        },
+        include: {
+          dealer: { select: { id: true, name: true, code: true, phone: true } },
+          reviewedBy: { select: { id: true, fullName: true } },
+          items: { include: { product: { include: { company: true } } } },
+          transfer: {
+            include: {
+              dealer: true,
+              items: {
+                include: {
+                  product: { include: { company: true } },
+                  units: { select: DEALER_BILL_UNIT_SELECT },
+                },
+              },
+            },
+          },
+        },
+      });
+
+      return updatedReq;
+    });
+
+    res.json({
+      success: true,
+      data: {
+        ...approved,
+        transfer: approved.transfer ? await attachBarcodesToDealerTransfer(approved.transfer) : null,
+      },
+    });
+  }),
+);
+
+operationsRouter.patch(
+  '/dealer-stock-requests/:id/reject',
+  authenticateToken,
+  requireRole(USER_ROLES.ADMIN),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const requestId = String(req.params.id);
+    const reviewNotes = req.body?.reviewNotes ? String(req.body.reviewNotes).trim() : null;
+
+    const existing = await prisma.dealerStockRequest.findUnique({ where: { id: requestId } });
+    if (!existing) {
+      throw new HttpError(404, 'Dealer stock request not found');
+    }
+    if (existing.status !== 'PENDING') {
+      throw new HttpError(400, `Stock request ${existing.requestNumber} is already ${existing.status}`);
+    }
+
+    const updated = await prisma.dealerStockRequest.update({
+      where: { id: requestId },
+      data: {
+        status: 'REJECTED',
+        reviewedById: req.user!.userId,
+        reviewedAt: new Date(),
+        reviewNotes,
+      },
+      include: {
+        dealer: { select: { id: true, name: true, code: true, phone: true } },
+        items: { include: { product: { include: { company: true } } } },
+      },
+    });
+
+    res.json({ success: true, data: updated });
+  }),
+);
+
+// Dealer Stock Transfer Bills (separate from retail Customer Invoices)
+operationsRouter.get(
+  '/dealer-bills',
+  authenticateToken,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    if (req.user!.role === USER_ROLES.DEALER && !req.user!.dealerId) {
+      res.json({ success: true, data: [] });
+      return;
+    }
+    const where =
+      req.user!.role === USER_ROLES.DEALER && req.user!.dealerId
+        ? { dealerId: req.user!.dealerId }
+        : {};
+
+    const bills = await prisma.dealerTransfer.findMany({
+      where,
+      orderBy: { transferredAt: 'desc' },
+      take: 100,
+      include: {
+        dealer: { select: { id: true, name: true, code: true, phone: true, address: true, outstandingBalance: true } },
+        createdBy: { select: { id: true, fullName: true } },
+        stockRequest: { select: { id: true, requestNumber: true, requestedAt: true } },
+        items: {
+          include: {
+            product: { include: { company: true } },
+            units: {
+              select: DEALER_BILL_UNIT_SELECT,
+            },
+          },
+        },
+      },
+    });
+
+    const enrichedBills = await Promise.all(
+      bills.map((bill) => attachBarcodesToDealerTransfer(bill)),
+    );
+
+    res.json({ success: true, data: enrichedBills });
   }),
 );
 
@@ -545,34 +1101,31 @@ operationsRouter.post(
 operationsRouter.get(
   '/customers',
   authenticateToken,
-  asyncHandler(async (req, res) => {
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
     const q = req.query.q ? String(req.query.q).trim() : '';
+
+    if (user.role === USER_ROLES.DEALER && !user.dealerId) {
+      res.json({ success: true, data: [] });
+      return;
+    }
+
+    const scopedDealerId = user.role === USER_ROLES.DEALER ? user.dealerId! : undefined;
+    const searchWhere = buildCustomerSearchWhere(q, scopedDealerId);
+    const dealerScope = scopedDealerId ? getDealerCustomerScope(scopedDealerId) : undefined;
+    const where: Prisma.CustomerWhereInput | undefined =
+      dealerScope && searchWhere
+        ? { AND: [dealerScope, searchWhere] }
+        : dealerScope ?? searchWhere;
+
     const customers = await prisma.customer.findMany({
-      where: q
-        ? {
-            OR: [
-              { fullName: { contains: q, mode: 'insensitive' } },
-              { phone: { contains: q, mode: 'insensitive' } },
-              {
-                warranties: {
-                  some: {
-                    batteryUnit: {
-                      OR: [
-                        { barcode: { contains: q, mode: 'insensitive' } },
-                        { serialNumber: { contains: q, mode: 'insensitive' } },
-                      ],
-                    },
-                  },
-                },
-              },
-            ],
-          }
-        : undefined,
+      where,
       orderBy: { createdAt: 'desc' },
       take: 100,
       include: {
-        _count: { select: { sales: true, warranties: true } },
+        _count: buildCustomerCountInclude(scopedDealerId),
         warranties: {
+          ...(scopedDealerId ? { where: { sale: { dealerId: scopedDealerId } } } : {}),
           orderBy: { createdAt: 'desc' },
           take: 25,
           include: {
@@ -596,37 +1149,13 @@ operationsRouter.get(
 operationsRouter.post(
   '/customers',
   authenticateToken,
-  asyncHandler(async (req, res) => {
-    const fullName = String(req.body?.fullName ?? '').trim();
-    const phone = String(req.body?.phone ?? '').trim();
-
-    if (!fullName || !phone) {
-      throw new HttpError(400, 'Customer fullName and phone are required');
-    }
-
-    const email = req.body?.email ? String(req.body.email).trim() : undefined;
-    const address = req.body?.address ? String(req.body.address).trim() : undefined;
-    const vehicleNumber = req.body?.vehicleNumber
-      ? String(req.body.vehicleNumber).trim().toUpperCase()
-      : undefined;
-
-    const customer = await prisma.customer.upsert({
-      where: { phone },
-      update: {
-        fullName,
-        ...(email !== undefined ? { email } : {}),
-        ...(address !== undefined ? { address } : {}),
-        ...(vehicleNumber !== undefined ? { vehicleNumber } : {}),
-      },
-      create: {
-        fullName,
-        phone,
-        email: email ?? null,
-        address: address ?? null,
-        vehicleNumber: vehicleNumber ?? null,
-      },
-      include: { _count: { select: { sales: true, warranties: true } } },
-    });
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const customer = await upsertCustomerForActor(
+      prisma,
+      req.user!,
+      (req.body ?? {}) as Record<string, unknown>,
+      true,
+    );
     res.status(201).json({ success: true, data: customer });
   }),
 );
@@ -636,6 +1165,10 @@ operationsRouter.get(
   '/sales',
   authenticateToken,
   asyncHandler(async (req: AuthenticatedRequest, res) => {
+    if (req.user!.role === USER_ROLES.DEALER && !req.user!.dealerId) {
+      res.json({ success: true, data: [] });
+      return;
+    }
     const where =
       req.user!.role === USER_ROLES.DEALER && req.user!.dealerId
         ? { dealerId: req.user!.dealerId }
@@ -769,34 +1302,23 @@ operationsRouter.post(
         ? await tx.customer.findUnique({ where: { id: customerIdInput } })
         : null;
 
-      if (!customer && inlineCustomer) {
-        const fullName = String(inlineCustomer.fullName ?? '').trim();
-        const phone = String(inlineCustomer.phone ?? '').trim();
-        if (!fullName || !phone) {
-          throw new HttpError(400, 'Customer fullName and phone are required');
-        }
-        const email = inlineCustomer.email ? String(inlineCustomer.email).trim() : undefined;
-        const address = inlineCustomer.address ? String(inlineCustomer.address).trim() : undefined;
-        const vehicleNumber = inlineCustomer.vehicleNumber
-          ? String(inlineCustomer.vehicleNumber).trim().toUpperCase()
-          : undefined;
-
-        customer = await tx.customer.upsert({
-          where: { phone },
-          update: {
-            fullName,
-            ...(email !== undefined ? { email } : {}),
-            ...(address !== undefined ? { address } : {}),
-            ...(vehicleNumber !== undefined ? { vehicleNumber } : {}),
-          },
-          create: {
-            fullName,
-            phone,
-            email: email ?? null,
-            address: address ?? null,
-            vehicleNumber: vehicleNumber ?? null,
-          },
+      if (customer && isDealerSale && user.dealerId) {
+        const allowed = await tx.customer.findFirst({
+          where: { id: customer.id, ...getDealerCustomerScope(user.dealerId) },
+          select: { id: true },
         });
+        if (!allowed) {
+          throw new HttpError(403, 'You can only bill customers belonging to your dealer account');
+        }
+      }
+
+      if (!customer && inlineCustomer) {
+        customer = await upsertCustomerForActor(
+          tx,
+          user,
+          inlineCustomer as Record<string, unknown>,
+          false,
+        );
       }
 
       if (!customer) {
@@ -1044,6 +1566,10 @@ operationsRouter.get(
   '/invoices',
   authenticateToken,
   asyncHandler(async (req: AuthenticatedRequest, res) => {
+    if (req.user!.role === USER_ROLES.DEALER && !req.user!.dealerId) {
+      res.json({ success: true, data: [] });
+      return;
+    }
     const where =
       req.user!.role === USER_ROLES.DEALER && req.user!.dealerId
         ? { sale: { dealerId: req.user!.dealerId } }
@@ -1198,6 +1724,10 @@ operationsRouter.get(
   '/credit-reminders',
   authenticateToken,
   asyncHandler(async (req: AuthenticatedRequest, res) => {
+    if (req.user!.role === USER_ROLES.DEALER && !req.user!.dealerId) {
+      res.json({ success: true, data: [] });
+      return;
+    }
     const dealerFilter =
       req.user!.role === USER_ROLES.DEALER && req.user!.dealerId
         ? { dealerId: req.user!.dealerId }
@@ -1302,6 +1832,10 @@ operationsRouter.get(
   '/payments',
   authenticateToken,
   asyncHandler(async (req: AuthenticatedRequest, res) => {
+    if (req.user!.role === USER_ROLES.DEALER && !req.user!.dealerId) {
+      res.json({ success: true, data: [] });
+      return;
+    }
     const where =
       req.user!.role === USER_ROLES.DEALER && req.user!.dealerId
         ? {

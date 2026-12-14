@@ -146,7 +146,11 @@ catalogRouter.get(
     const productId = req.query.productId ? String(req.query.productId) : undefined;
 
     const where: Record<string, unknown> = {};
-    if (req.user!.role === USER_ROLES.DEALER && req.user!.dealerId) {
+    if (req.user!.role === USER_ROLES.DEALER) {
+      if (!req.user!.dealerId) {
+        res.json({ success: true, data: [] });
+        return;
+      }
       where.dealerId = req.user!.dealerId;
     }
     if (status) where.status = status;
@@ -424,6 +428,26 @@ catalogRouter.get(
   '/inventory',
   authenticateToken,
   asyncHandler(async (req: AuthenticatedRequest, res) => {
+    if (req.user!.role === USER_ROLES.DEALER && !req.user!.dealerId) {
+      res.json({
+        success: true,
+        data: {
+          shopInventory: [],
+          dealerInventory: [],
+          summary: {
+            totalShopUnits: 0,
+            totalDealerUnits: 0,
+            totalSoldUnits: 0,
+            lowStockCount: 0,
+            stockPurchaseValue: 0,
+            stockRetailValue: 0,
+          },
+          recentMovements: [],
+        },
+      });
+      return;
+    }
+
     if (req.user!.role === USER_ROLES.DEALER && req.user!.dealerId) {
       const dealerId = req.user!.dealerId;
       const [dealerStocks, dealerSoldCount, dealerSaleItems] = await Promise.all([
