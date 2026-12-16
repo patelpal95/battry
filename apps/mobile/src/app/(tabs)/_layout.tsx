@@ -19,6 +19,13 @@ export default function TabsLayout() {
         headerTitleStyle: { fontWeight: '700' },
         tabBarActiveTintColor: ErpColors.primary,
         tabBarInactiveTintColor: ErpColors.textMuted,
+        tabBarLabelStyle: {
+          fontSize: 10,
+          fontWeight: '700',
+        },
+        tabBarItemStyle: {
+          paddingHorizontal: 1,
+        },
         tabBarStyle: {
           backgroundColor: '#FFFFFF',
           borderTopColor: ErpColors.border,
@@ -33,6 +40,7 @@ export default function TabsLayout() {
         name="index"
         options={{
           title: 'Dashboard',
+          tabBarLabel: 'Dashboard',
           headerTitle: `BatteryPro ERP • ${user?.role ?? ''}`,
           tabBarIcon: ({ color, size }) => (
             <Ionicons name="speedometer-outline" size={size} color={String(color)} />
@@ -43,6 +51,7 @@ export default function TabsLayout() {
         name="inventory"
         options={{
           title: 'Inventory',
+          tabBarLabel: 'Inventory',
           tabBarIcon: ({ color, size }) => (
             <Ionicons name="battery-charging-outline" size={size} color={String(color)} />
           ),
@@ -52,8 +61,19 @@ export default function TabsLayout() {
         name="sales"
         options={{
           title: 'Sales & Ops',
+          tabBarLabel: 'Sales',
           tabBarIcon: ({ color, size }) => (
             <Ionicons name="cart-outline" size={size} color={String(color)} />
+          ),
+        }}
+      />
+      <Tabs.Screen
+        name="customers"
+        options={{
+          title: 'Customers',
+          tabBarLabel: 'Customers',
+          tabBarIcon: ({ color, size }) => (
+            <Ionicons name="people-outline" size={size} color={String(color)} />
           ),
         }}
       />
@@ -61,6 +81,7 @@ export default function TabsLayout() {
         name="warranty"
         options={{
           title: 'Warranty',
+          tabBarLabel: 'Warranty',
           tabBarIcon: ({ color, size }) => (
             <Ionicons name="shield-checkmark-outline" size={size} color={String(color)} />
           ),
@@ -70,6 +91,7 @@ export default function TabsLayout() {
         name="more"
         options={{
           title: 'Reports & Admin',
+          tabBarLabel: 'Admin',
           tabBarIcon: ({ color, size }) => (
             <Ionicons name="bar-chart-outline" size={size} color={String(color)} />
           ),

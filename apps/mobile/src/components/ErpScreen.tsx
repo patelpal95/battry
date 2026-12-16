@@ -1,6 +1,15 @@
 import { Ionicons } from '@expo/vector-icons';
-import type { ReactNode } from 'react';
-import { RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { type ReactNode, useEffect, useState } from 'react';
+import {
+  Keyboard,
+  KeyboardAvoidingView,
+  Platform,
+  RefreshControl,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
 
 import { ErpColors } from '@/theme/colors';
 
@@ -13,18 +22,45 @@ export function ErpScreen({
   refreshing?: boolean;
   onRefresh?: () => void;
 }) {
+  const [keyboardHeight, setKeyboardHeight] = useState(0);
+
+  useEffect(() => {
+    if (Platform.OS === 'web') return undefined;
+    const showSub = Keyboard.addListener('keyboardDidShow', (evt) => {
+      setKeyboardHeight(evt.endCoordinates?.height ?? 300);
+    });
+    const hideSub = Keyboard.addListener('keyboardDidHide', () => {
+      setKeyboardHeight(0);
+    });
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+    };
+  }, []);
+
   return (
-    <ScrollView
+    <KeyboardAvoidingView
       style={styles.root}
-      contentContainerStyle={styles.content}
-      refreshControl={
-        onRefresh ? (
-          <RefreshControl refreshing={Boolean(refreshing)} onRefresh={onRefresh} />
-        ) : undefined
-      }
+      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
     >
-      <View style={styles.inner}>{children}</View>
-    </ScrollView>
+      <ScrollView
+        style={styles.root}
+        contentContainerStyle={[
+          styles.content,
+          keyboardHeight > 0 ? { paddingBottom: keyboardHeight + 48 } : null,
+        ]}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="interactive"
+        automaticallyAdjustKeyboardInsets
+        refreshControl={
+          onRefresh ? (
+            <RefreshControl refreshing={Boolean(refreshing)} onRefresh={onRefresh} />
+          ) : undefined
+        }
+      >
+        <View style={styles.inner}>{children}</View>
+      </ScrollView>
+    </KeyboardAvoidingView>
   );
 }
 

@@ -1,10 +1,10 @@
 import { Ionicons } from '@expo/vector-icons';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 
 import { ErpButton } from '@/components/ErpButton';
 import { ErpInput } from '@/components/ErpInput';
-import { formatCurrency } from '@/components/SegmentedBar';
+import { SegmentedBar, formatCurrency } from '@/components/SegmentedBar';
 import { StatusPill } from '@/components/StatusPill';
 import { apiRequest } from '@/services/api';
 import { ErpColors } from '@/theme/colors';
@@ -19,6 +19,15 @@ export interface DealerOrderProduct {
   shopStockQty: number;
   company?: { name: string };
 }
+
+type PaymentMethodOption = 'CASH' | 'UPI' | 'CARD' | 'BANK_TRANSFER' | 'CREDIT';
+const PAYMENT_METHOD_OPTIONS: Array<{ value: PaymentMethodOption; label: string }> = [
+  { value: 'CASH', label: 'Cash' },
+  { value: 'UPI', label: 'UPI' },
+  { value: 'BANK_TRANSFER', label: 'Bank Transfer' },
+  { value: 'CARD', label: 'Card' },
+  { value: 'CREDIT', label: 'Credit' },
+];
 
 interface DealerStockOrderFormProps {
   token: string | null;
@@ -35,8 +44,26 @@ export function DealerStockOrderForm({
 }: DealerStockOrderFormProps) {
   const [search, setSearch] = useState('');
   const [qtys, setQtys] = useState<Record<string, string>>({});
+  const [method, setMethod] = useState<PaymentMethodOption>('CASH');
+  const [paidNowInput, setPaidNowInput] = useState('');
+  const [paidEdited, setPaidEdited] = useState(false);
   const [notes, setNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [dealerBalance, setDealerBalance] = useState<{
+    availableBalance: number;
+    outstandingPayable: number;
+    creditLimit?: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!token) return;
+    apiRequest<{ availableBalance: number; outstandingPayable: number; creditLimit?: number }>(
+      '/api/shop-balance',
+      { token },
+    )
+      .then((res) => setDealerBalance(res))
+      .catch(() => {});
+  }, [token]);
 
   const selectedIds = useMemo(() => Object.keys(qtys), [qtys]);
 
@@ -73,9 +100,26 @@ export function DealerStockOrderForm({
 
   const totalUnits = useMemo(() => orderLines.reduce((sum, l) => sum + l.qty, 0), [orderLines]);
   const estimatedTotal = useMemo(
-    () => orderLines.reduce((sum, l) => sum + l.lineTotal, 0),
+    () => Number(orderLines.reduce((sum, l) => sum + l.lineTotal, 0).toFixed(2)),
     [orderLines],
   );
+
+  useEffect(() => {
+    if (!paidEdited && dealerBalance) {
+      if (method === 'CREDIT') {
+        setPaidNowInput('0');
+      } else {
+        const autoPay = Math.max(0, Math.min(dealerBalance.availableBalance, estimatedTotal));
+        setPaidNowInput(estimatedTotal > 0 ? String(autoPay) : '0');
+      }
+    }
+  }, [estimatedTotal, method, paidEdited, dealerBalance]);
+
+  const effectivePaid = Math.min(
+    estimatedTotal,
+    Math.max(0, Number(paidNowInput || 0) || 0),
+  );
+  const creditDue = Math.max(0, Number((estimatedTotal - effectivePaid).toFixed(2)));
 
   function toggleProduct(product: DealerOrderProduct) {
     setQtys((prev) => {
@@ -115,13 +159,17 @@ export function DealerStockOrderForm({
         token,
         body: {
           items: orderLines.map((l) => ({ productId: l.product.id, quantity: l.qty })),
+          paymentMethod: effectivePaid === 0 ? 'CREDIT' : method,
+          proposedPaidAmount: effectivePaid,
           notes: notes.trim() || undefined,
         },
       });
       setQtys({});
       setNotes('');
+      setPaidEdited(false);
+      setMethod('CASH');
       await onSuccess(
-        `Stock order ${created.requestNumber} (${orderLines.length} models, ${totalUnits} batteries) sent to Owner for approval!`,
+        `Stock order ${created.requestNumber} (${orderLines.length} models, ${totalUnits} batteries • Pay ${formatCurrency(effectivePaid)}, Credit ${formatCurrency(creditDue)}) sent to Owner!`,
       );
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Failed to submit stock order request');
@@ -217,7 +265,7 @@ export function DealerStockOrderForm({
 
                 {exceedsShop ? (
                   <Text style={styles.warnText}>
-                    Note: Requested qty ({qty}) is higher than Owner&apos;s current shop stock ({product.shopStockQty}). Owner may purchase stock before approving.
+                    Note: Requested qty ({qty}) is higher than Owner&apos;s current shop stock ({product.shopStockQty}). Owner may purchase stock or adjust qty on approval.
                   </Text>
                 ) : null}
               </View>
@@ -240,6 +288,86 @@ export function DealerStockOrderForm({
           </Text>
         </View>
       )}
+
+      {dealerBalance ? (
+        <View style={styles.cashBox}>
+          <View style={styles.summaryRow}>
+            <Text style={styles.sectionLbl}>My Shop Available Balance (Cash / Collected)</Text>
+            <StatusPill
+              label={formatCurrency(dealerBalance.availableBalance)}
+              tone={dealerBalance.availableBalance > 0 ? 'success' : 'warning'}
+            />
+          </View>
+          <Text style={styles.lineSub}>
+            Current Payable Due to Owner: {formatCurrency(dealerBalance.outstandingPayable)}
+            {dealerBalance.creditLimit ? ` • Credit Limit: ${formatCurrency(dealerBalance.creditLimit)}` : ''}
+          </Text>
+          {estimatedTotal > 0 ? (
+            <View style={styles.quickRow}>
+              {dealerBalance.availableBalance > 0 ? (
+                <ErpButton
+                  title={`Pay Shop Balance (${formatCurrency(Math.min(dealerBalance.availableBalance, estimatedTotal))})`}
+                  variant="secondary"
+                  style={styles.smallBtn}
+                  onPress={() => {
+                    const maxPay = Math.max(0, Math.min(dealerBalance.availableBalance, estimatedTotal));
+                    setMethod(maxPay > 0 ? 'CASH' : 'CREDIT');
+                    setPaidEdited(true);
+                    setPaidNowInput(String(maxPay));
+                  }}
+                />
+              ) : null}
+              <ErpButton
+                title="Take Full on Credit"
+                variant="outline"
+                style={styles.smallBtn}
+                onPress={() => {
+                  setMethod('CREDIT');
+                  setPaidEdited(true);
+                  setPaidNowInput('0');
+                }}
+              />
+            </View>
+          ) : null}
+        </View>
+      ) : null}
+
+      <Text style={styles.sectionLbl}>Payment Method &amp; Credit Split</Text>
+      <SegmentedBar
+        value={method}
+        onChange={(nextMethod) => {
+          setMethod(nextMethod);
+          if (nextMethod === 'CREDIT') {
+            setPaidEdited(true);
+            setPaidNowInput('0');
+          } else {
+            setPaidEdited(false);
+          }
+        }}
+        options={PAYMENT_METHOD_OPTIONS}
+      />
+
+      <ErpInput
+        label={method === 'CREDIT' ? 'Pay Now ₹ (0 = Full Credit)' : 'Pay Now from Shop Cash ₹'}
+        value={paidNowInput}
+        onChangeText={(val) => {
+          setPaidEdited(true);
+          setPaidNowInput(val.replace(/[^0-9.]/g, ''));
+        }}
+        keyboardType="numeric"
+        placeholder="0"
+      />
+
+      {estimatedTotal > 0 ? (
+        <StatusPill
+          label={
+            creditDue > 0
+              ? `Pay Now: ${formatCurrency(effectivePaid)} • Remaining on Credit: ${formatCurrency(creditDue)}`
+              : `Full Pay: ${formatCurrency(effectivePaid)}`
+          }
+          tone={creditDue > 0 ? 'warning' : 'success'}
+        />
+      ) : null}
 
       <ErpInput
         label="Order Note to Owner (optional)"
@@ -299,7 +427,13 @@ const styles = StyleSheet.create({
   lineHeader: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   lineTitle: { fontSize: 14, fontWeight: '800', color: ErpColors.textPrimary },
   lineSub: { fontSize: 11, color: ErpColors.textSecondary },
-  qtyRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  qtyRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
   miniLbl: { fontSize: 12, fontWeight: '700', color: ErpColors.textSecondary },
   stepper: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   stepBtn: {
@@ -313,23 +447,29 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   qtyInput: {
-    width: 60,
+    width: 56,
+    height: 36,
     backgroundColor: '#FFFFFF',
     borderWidth: 1,
     borderColor: ErpColors.border,
     borderRadius: 10,
-    paddingHorizontal: 8,
-    paddingVertical: 6,
+    paddingHorizontal: 6,
+    paddingVertical: 0,
     fontSize: 14,
+    lineHeight: 18,
     fontWeight: '800',
     color: ErpColors.textPrimary,
     textAlign: 'center',
+    textAlignVertical: 'center',
+    includeFontPadding: false,
   },
   warnText: { fontSize: 11, color: ErpColors.warningText, fontWeight: '600' },
   summaryStrip: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    flexWrap: 'wrap',
+    gap: 8,
     backgroundColor: ErpColors.primarySoft,
     borderWidth: 1,
     borderColor: ErpColors.primaryBorder,
@@ -337,8 +477,25 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
     paddingVertical: 10,
   },
-  summaryTitle: { fontSize: 13, fontWeight: '800', color: ErpColors.primaryDark },
+  summaryRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  summaryTitle: { flex: 1, minWidth: 150, fontSize: 13, fontWeight: '800', color: ErpColors.primaryDark },
   summaryAmount: { fontSize: 16, fontWeight: '900', color: ErpColors.primary },
+  cashBox: {
+    backgroundColor: '#EFF6FF',
+    borderWidth: 1,
+    borderColor: ErpColors.primaryBorder,
+    borderRadius: 12,
+    padding: 12,
+    gap: 6,
+  },
+  quickRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 2 },
+  smallBtn: { paddingVertical: 6, paddingHorizontal: 10 },
   emptyBox: {
     flexDirection: 'row',
     alignItems: 'center',

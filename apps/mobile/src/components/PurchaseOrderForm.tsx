@@ -69,6 +69,19 @@ export function PurchaseOrderForm({
   const [paymentRef, setPaymentRef] = useState('');
   const [purchaseDate, setPurchaseDate] = useState(todayIsoDate);
   const [submitting, setSubmitting] = useState(false);
+  const [shopBalance, setShopBalance] = useState<{
+    availableBalance: number;
+    outstandingPayable: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!token) return;
+    apiRequest<{ availableBalance: number; outstandingPayable: number }>('/api/shop-balance', {
+      token,
+    })
+      .then((res) => setShopBalance(res))
+      .catch(() => {});
+  }, [token]);
 
   useEffect(() => {
     if (!supplierId && suppliers.length > 0) {
@@ -231,6 +244,11 @@ export function PurchaseOrderForm({
       setPaymentRef('');
       setPaidManuallyEdited(false);
       setMethod('BANK_TRANSFER');
+      apiRequest<{ availableBalance: number; outstandingPayable: number }>('/api/shop-balance', {
+        token,
+      })
+        .then((res) => setShopBalance(res))
+        .catch(() => {});
       await onSuccess(
         `Purchase Bill ${created.purchaseNumber} saved (${validItems.length} models, +${totalUnits} batteries added to Live Stock)!`,
       );
@@ -391,6 +409,47 @@ export function PurchaseOrderForm({
       ) : null}
 
       <Text style={styles.fieldLbl}>3) Payment Method &amp; Bill Details</Text>
+      {shopBalance ? (
+        <View style={styles.cashBox}>
+          <View style={styles.summaryRow}>
+            <Text style={styles.cashLbl}>Shop Available Balance (Cash / Funds)</Text>
+            <StatusPill
+              label={formatCurrency(shopBalance.availableBalance)}
+              tone={shopBalance.availableBalance > 0 ? 'success' : 'warning'}
+            />
+          </View>
+          <Text style={styles.modelSub}>
+            Current Supplier Payable Due: {formatCurrency(shopBalance.outstandingPayable)}
+          </Text>
+          {totalBill > 0 ? (
+            <View style={styles.twoCol}>
+              {shopBalance.availableBalance > 0 ? (
+                <ErpButton
+                  title={`Pay Shop Balance (${formatCurrency(Math.min(shopBalance.availableBalance, totalBill))})`}
+                  variant="secondary"
+                  style={styles.smallBtn}
+                  onPress={() => {
+                    const maxPay = Math.max(0, Math.min(shopBalance.availableBalance, totalBill));
+                    setMethod(maxPay > 0 ? 'CASH' : 'CREDIT');
+                    setPaidManuallyEdited(true);
+                    setPaidAmount(String(maxPay));
+                  }}
+                />
+              ) : null}
+              <ErpButton
+                title="Take Full on Credit"
+                variant="outline"
+                style={styles.smallBtn}
+                onPress={() => {
+                  setMethod('CREDIT');
+                  setPaidManuallyEdited(true);
+                  setPaidAmount('0');
+                }}
+              />
+            </View>
+          ) : null}
+        </View>
+      ) : null}
       <SegmentedBar
         value={method}
         onChange={(nextMethod) => {
@@ -427,8 +486,19 @@ export function PurchaseOrderForm({
         </View>
       </View>
 
+      {shopBalance && effectivePaid > shopBalance.availableBalance ? (
+        <Text style={styles.warnText}>
+          Note: Paid amount ({formatCurrency(effectivePaid)}) is higher than current Shop Available Balance ({formatCurrency(shopBalance.availableBalance)}).
+        </Text>
+      ) : null}
+
       {creditPayableDue > 0 ? (
-        <StatusPill label={`Credit Payable Due: ${formatCurrency(creditPayableDue)}`} tone="warning" />
+        <StatusPill
+          label={`Paid Now: ${formatCurrency(effectivePaid)} • Credit Payable Due: ${formatCurrency(creditPayableDue)}`}
+          tone="warning"
+        />
+      ) : totalBill > 0 ? (
+        <StatusPill label={`Paid in Full: ${formatCurrency(effectivePaid)}`} tone="success" />
       ) : null}
 
       <ErpInput
@@ -480,6 +550,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    flexWrap: 'wrap',
     gap: 8,
   },
   modelTitle: { fontSize: 14, fontWeight: '700', color: ErpColors.textPrimary },
@@ -504,14 +575,19 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   qtyInput: {
-    width: 48,
+    width: 50,
     height: 36,
+    paddingVertical: 0,
+    paddingHorizontal: 4,
     borderWidth: 1,
     borderColor: ErpColors.border,
     borderRadius: 8,
     backgroundColor: '#FFFFFF',
     textAlign: 'center',
-    fontSize: 13,
+    textAlignVertical: 'center',
+    includeFontPadding: false,
+    fontSize: 14,
+    lineHeight: 18,
     fontWeight: '800',
     color: ErpColors.textPrimary,
   },
@@ -535,8 +611,19 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
+    flexWrap: 'wrap',
     gap: 8,
   },
   summaryLbl: { fontSize: 13, fontWeight: '800', color: ErpColors.textPrimary },
   summaryVal: { fontSize: 16, fontWeight: '800', color: ErpColors.primaryDark },
+  cashBox: {
+    backgroundColor: '#EFF6FF',
+    borderWidth: 1,
+    borderColor: ErpColors.primaryBorder,
+    borderRadius: 12,
+    padding: 10,
+    gap: 6,
+  },
+  cashLbl: { fontSize: 12, fontWeight: '800', color: ErpColors.primaryDark, flex: 1 },
+  warnText: { fontSize: 11, fontWeight: '700', color: ErpColors.warningText },
 });

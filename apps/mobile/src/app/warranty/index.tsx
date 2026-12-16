@@ -6,7 +6,11 @@ import { ErpButton } from '@/components/ErpButton';
 import { ErpCard } from '@/components/ErpCard';
 import { ErpInput } from '@/components/ErpInput';
 import { ErpScreen } from '@/components/ErpScreen';
-import { QrScannerModal } from '@/components/QrScannerModal';
+import {
+  BarcodeScanBar,
+  QrScannerModal,
+  pickAndDecodeBarcodeImage,
+} from '@/components/QrScannerModal';
 import { StatusPill } from '@/components/StatusPill';
 import { WarrantyCertificate } from '@/components/WarrantyCertificate';
 import { fetchPublicWarranty } from '@/services/api';
@@ -23,8 +27,26 @@ export default function PublicWarrantyScreen() {
   const [code, setCode] = useState('EXD55-2026-006');
   const [loading, setLoading] = useState(false);
   const [scannerOpen, setScannerOpen] = useState(false);
+  const [galleryLoading, setGalleryLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<PublicWarrantyLookup | null>(null);
+
+  async function handleGalleryPick() {
+    setError(null);
+    setGalleryLoading(true);
+    try {
+      const picked = await pickAndDecodeBarcodeImage();
+      if (picked.status === 'canceled') return;
+      if (picked.status === 'error') {
+        setError(picked.message);
+        return;
+      }
+      setCode(picked.code);
+      await handleLookup(picked.code);
+    } finally {
+      setGalleryLoading(false);
+    }
+  }
 
   async function handleLookup(targetCode = code) {
     const clean = targetCode.trim();
@@ -54,13 +76,13 @@ export default function PublicWarrantyScreen() {
 
       <ErpCard
         title="Verify Your Battery"
-        subtitle="Use your camera, USB scanner, or enter the battery barcode / serial"
+        subtitle="Use Camera, Gallery Photo, or enter the battery barcode / serial"
         icon="barcode-outline"
       >
-        <ErpButton
-          title="Scan Battery Barcode (Camera / USB / Image)"
-          icon="scan-outline"
-          onPress={() => setScannerOpen(true)}
+        <BarcodeScanBar
+          onCameraPress={() => setScannerOpen(true)}
+          onGalleryPress={() => void handleGalleryPick()}
+          galleryLoading={galleryLoading}
         />
 
         <ErpInput
@@ -69,6 +91,8 @@ export default function PublicWarrantyScreen() {
           onChangeText={setCode}
           autoCapitalize="characters"
           placeholder="EXD55-2026-006"
+          returnKeyType="search"
+          onSubmitEditing={() => void handleLookup()}
         />
 
         <ErpButton

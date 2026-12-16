@@ -8,7 +8,7 @@ import { DealerBillModal, type DealerBillDetail } from '@/components/DealerBillM
 import { DealerStockOrderForm } from '@/components/DealerStockOrderForm';
 import {
   DealerStockRequestList,
-  type ApprovedStockRequestItemInput,
+  type ApproveStockRequestPayload,
   type DealerStockRequestRow,
 } from '@/components/DealerStockRequestList';
 import { ErpButton } from '@/components/ErpButton';
@@ -17,7 +17,7 @@ import { ErpInput } from '@/components/ErpInput';
 import { ErpScreen, KpiTile } from '@/components/ErpScreen';
 import { PurchaseOrderForm } from '@/components/PurchaseOrderForm';
 import { QrScannerModal } from '@/components/QrScannerModal';
-import { SegmentedBar, formatCurrency, formatDateTime } from '@/components/SegmentedBar';
+import { SegmentedBar, formatCurrency, formatDate, formatDateTime } from '@/components/SegmentedBar';
 import { StatusPill } from '@/components/StatusPill';
 import { useAuth } from '@/context/AuthContext';
 import { apiRequest } from '@/services/api';
@@ -102,12 +102,32 @@ interface BarcodeLabelPayload {
   serialNumber: string;
   barcode: string;
   qrCodeId: string;
+  status?: string;
+  locationType?: string;
+  belongsToDealer?: boolean;
+  isSoldByOwner?: boolean;
+  canPrint?: boolean;
   publicWarrantyUrl: string;
-  printUrl?: string;
-  barcodeDataUrl: string;
+  printUrl?: string | null;
+  barcodeDataUrl: string | null;
   productName: string;
   companyName?: string;
   warrantyMonths?: number;
+  warrantyStatus?: 'ACTIVE' | 'EXPIRED' | 'CLAIMED' | 'NOT_SOLD';
+  isWarrantyActive?: boolean;
+  replacedWithSerial?: string | null;
+  warrantyNumber?: string | null;
+  warrantyDurationMonths?: number | null;
+  warrantyStartDate?: string | null;
+  warrantyEndDate?: string | null;
+  dealerWarranty?: {
+    isActive: boolean;
+    durationMonths: number;
+    startDate: string;
+    endDate: string;
+    dealerName?: string | null;
+    dealerCode?: string | null;
+  } | null;
 }
 
 interface GeneratedBarcodeSticker {
@@ -152,6 +172,8 @@ export default function InventoryScreen() {
   const [statusFilter, setStatusFilter] = useState<UnitStatusFilter>('ALL');
   const [scannerOpen, setScannerOpen] = useState(false);
   const [selectedBarcode, setSelectedBarcode] = useState<BarcodeLabelPayload | null>(null);
+  const [checkingBarcode, setCheckingBarcode] = useState(false);
+  const [showAllUnits, setShowAllUnits] = useState(false);
   const [showBarcodeGen, setShowBarcodeGen] = useState(true);
   const [genProductId, setGenProductId] = useState('');
   const [genPrefix, setGenPrefix] = useState('MFG');
@@ -182,11 +204,6 @@ export default function InventoryScreen() {
     if (!token) return;
     setLoading(true);
     try {
-      const params = new URLSearchParams();
-      if (unitSearch.trim()) params.set('q', unitSearch.trim());
-      if (statusFilter !== 'ALL') params.set('status', statusFilter);
-      const query = params.toString() ? `?${params.toString()}` : '';
-
       const [inv, prods, comps, unitList, supList, reqList] = await Promise.all([
         apiRequest<{
           shopInventory: Product[];
@@ -196,7 +213,7 @@ export default function InventoryScreen() {
         }>('/api/inventory', { token }),
         apiRequest<Product[]>('/api/products', { token }),
         apiRequest<Company[]>('/api/companies', { token }),
-        apiRequest<UnitRow[]>(`/api/units${query}`, { token }),
+        apiRequest<UnitRow[]>('/api/units', { token }),
         isAdmin ? apiRequest<Supplier[]>('/api/suppliers', { token }) : Promise.resolve([] as Supplier[]),
         apiRequest<DealerStockRequestRow[]>('/api/dealer-stock-requests', { token }),
       ]);
@@ -208,15 +225,20 @@ export default function InventoryScreen() {
       setCompanies(comps);
       setSuppliers(supList);
       setStockRequests(reqList);
-      if (!prodCompanyId && comps.length > 0) setProdCompanyId(comps[0].id);
-      if (!genProductId && prods.length > 0) {
-        setGenProductId(prods[0].id);
-        setGenPrefix(
-          (prods[0].sku || 'MFG')
-            .replace(/[^A-Za-z0-9-]/g, '')
-            .toUpperCase()
-            .slice(0, 8),
-        );
+      if (comps.length > 0) {
+        setProdCompanyId((prev) => prev || comps[0].id);
+      }
+      if (prods.length > 0) {
+        setGenProductId((prev) => {
+          if (prev) return prev;
+          setGenPrefix(
+            (prods[0].sku || 'MFG')
+              .replace(/[^A-Za-z0-9-]/g, '')
+              .toUpperCase()
+              .slice(0, 8),
+          );
+          return prods[0].id;
+        });
       }
       setUnits(unitList);
     } catch (err) {
@@ -227,7 +249,7 @@ export default function InventoryScreen() {
     } finally {
       setLoading(false);
     }
-  }, [token, isAdmin, unitSearch, statusFilter, prodCompanyId, genProductId]);
+  }, [token, isAdmin]);
 
   useEffect(() => {
     void loadAll();
@@ -238,6 +260,34 @@ export default function InventoryScreen() {
       void loadAll();
     }, [loadAll]),
   );
+
+  const filteredUnits = useMemo(() => {
+    const q = unitSearch.trim().toLowerCase();
+    const compactQ = q.replace(/[^a-z0-9]/g, '');
+    return units.filter((u) => {
+      if (statusFilter !== 'ALL' && u.status !== statusFilter) return false;
+      if (!q) return true;
+      const serial = u.serialNumber.toLowerCase();
+      const barcode = (u.barcode ?? '').toLowerCase();
+      const qr = u.qrCodeId.toLowerCase();
+      const prodName = u.product.name.toLowerCase();
+      if (
+        serial.includes(q) ||
+        barcode.includes(q) ||
+        qr.includes(q) ||
+        prodName.includes(q)
+      ) {
+        return true;
+      }
+      if (compactQ.length >= 4) {
+        return (
+          serial.replace(/[^a-z0-9]/g, '').includes(compactQ) ||
+          barcode.replace(/[^a-z0-9]/g, '').includes(compactQ)
+        );
+      }
+      return false;
+    });
+  }, [units, unitSearch, statusFilter]);
 
   const filteredShopStock = useMemo(() => {
     const q = stockSearch.trim().toLowerCase();
@@ -265,14 +315,14 @@ export default function InventoryScreen() {
 
   async function handleApproveStockRequest(
     reqRow: DealerStockRequestRow,
-    items: ApprovedStockRequestItemInput[],
+    payload: ApproveStockRequestPayload,
   ) {
     if (!token) return;
     setActionRequestId(reqRow.id);
     try {
       const approved = await apiRequest<DealerStockRequestRow>(
         `/api/dealer-stock-requests/${reqRow.id}/approve`,
-        { method: 'PATCH', token, body: { items } },
+        { method: 'PATCH', token, body: payload },
       );
       if (approved.transfer) {
         setActiveDealerBill(approved.transfer);
@@ -367,6 +417,8 @@ export default function InventoryScreen() {
 
   async function handleShowBarcode(code: string) {
     if (!token) return;
+    setMsg(null);
+    setCheckingBarcode(true);
     try {
       const label = await apiRequest<BarcodeLabelPayload>(
         `/api/units/${encodeURIComponent(code)}/barcode`,
@@ -374,10 +426,13 @@ export default function InventoryScreen() {
       );
       setSelectedBarcode(label);
     } catch (err) {
+      setSelectedBarcode(null);
       setMsg({
-        text: err instanceof Error ? err.message : 'Failed to load barcode sticker',
+        text: err instanceof Error ? err.message : 'Failed to check battery barcode',
         tone: 'error',
       });
+    } finally {
+      setCheckingBarcode(false);
     }
   }
 
@@ -444,11 +499,12 @@ export default function InventoryScreen() {
       <SegmentedBar
         value={section}
         onChange={setSection}
+        variant="grid"
         options={[
-          { value: 'stock', label: isDealer ? 'My Live Stock' : 'Live Stock & In/Out' },
-          { value: 'units', label: 'Barcodes & Serials' },
-          { value: 'products', label: `Models (${products.length})` },
-          { value: 'companies', label: `Brands (${companies.length})` },
+          { value: 'stock', label: isDealer ? 'My Live Stock' : 'Live Stock', icon: 'layers-outline' },
+          { value: 'units', label: 'Barcodes & Serials', icon: 'barcode-outline' },
+          { value: 'products', label: `Models (${products.length})`, icon: 'battery-charging-outline' },
+          { value: 'companies', label: `Brands (${companies.length})`, icon: 'business-outline' },
         ]}
       />
 
@@ -553,7 +609,7 @@ export default function InventoryScreen() {
                 requests={stockRequests.filter((r) => r.status === 'PENDING')}
                 canApprove={isAdmin}
                 actionRequestId={actionRequestId}
-                onApprove={(r, items) => void handleApproveStockRequest(r, items)}
+                onApprove={(r, payload) => void handleApproveStockRequest(r, payload)}
                 onReject={(r) => void handleRejectStockRequest(r)}
                 onOpenBill={setActiveDealerBill}
               />
@@ -693,7 +749,7 @@ export default function InventoryScreen() {
               requests={stockRequests}
               canApprove={isAdmin}
               actionRequestId={actionRequestId}
-              onApprove={(r, items) => void handleApproveStockRequest(r, items)}
+              onApprove={(r, payload) => void handleApproveStockRequest(r, payload)}
               onReject={(r) => void handleRejectStockRequest(r)}
               onOpenBill={setActiveDealerBill}
               emptyMessage={
@@ -737,7 +793,7 @@ export default function InventoryScreen() {
 
       {section === 'units' ? (
         <>
-          {!isDealer ? (
+          {isAdmin ? (
             <ErpCard
               title="Manufacturer Barcode Generator"
             subtitle="Create barcodes for manufactured batteries — print stickers & optionally add straight to stock"
@@ -870,8 +926,8 @@ export default function InventoryScreen() {
             title="Find Battery by Barcode or Serial"
             subtitle={
               isDealer
-                ? 'Barcodes are assigned by Owner/Company on Stock Bills — tap any battery to view/print its barcode'
-                : 'Track every battery across Shop Stock, Dealer Stock & Sold Customers'
+                ? 'Owner, Staff & Dealer can scan any battery barcode to check Warranty Active / Not Active (printing disabled for Dealers)'
+                : 'Owner, Staff & Dealer can scan any battery barcode to check Warranty Active / Not Active & track stock'
             }
             icon="search-outline"
             rightSlot={
@@ -889,7 +945,22 @@ export default function InventoryScreen() {
               value={unitSearch}
               onChangeText={setUnitSearch}
               placeholder="Scan barcode or type serial (e.g. EXD55)"
+              returnKeyType="search"
+              onSubmitEditing={() => {
+                if (unitSearch.trim()) {
+                  void handleShowBarcode(unitSearch.trim());
+                }
+              }}
             />
+            {unitSearch.trim() ? (
+              <ErpButton
+                title={isDealer ? 'Check Barcode & Warranty Status' : 'Lookup Battery Barcode'}
+                icon="shield-checkmark-outline"
+                variant="secondary"
+                loading={checkingBarcode}
+                onPress={() => void handleShowBarcode(unitSearch.trim())}
+              />
+            ) : null}
             <SegmentedBar
               value={statusFilter}
               onChange={setStatusFilter}
@@ -912,31 +983,183 @@ export default function InventoryScreen() {
 
           {selectedBarcode ? (
             <ErpCard
-              title="Battery Barcode Sticker"
+              title={
+                isDealer || selectedBarcode.canPrint === false
+                  ? 'Battery Barcode & Warranty Check'
+                  : 'Battery Barcode Sticker'
+              }
               subtitle={`${selectedBarcode.companyName ?? ''} • ${selectedBarcode.productName}`}
-              icon="barcode-outline"
+              icon={isDealer || selectedBarcode.canPrint === false ? 'shield-checkmark-outline' : 'barcode-outline'}
+              rightSlot={
+                selectedBarcode.warrantyStatus ? (
+                  <StatusPill
+                    label={
+                      selectedBarcode.warrantyStatus !== 'NOT_SOLD'
+                        ? selectedBarcode.isWarrantyActive
+                          ? 'WARRANTY ACTIVE'
+                          : 'WARRANTY NOT ACTIVE'
+                        : selectedBarcode.dealerWarranty
+                          ? selectedBarcode.dealerWarranty.isActive
+                            ? 'OWNER→DEALER ACTIVE'
+                            : 'OWNER→DEALER EXPIRED'
+                          : 'IN SHOP STOCK'
+                    }
+                    tone={
+                      selectedBarcode.warrantyStatus !== 'NOT_SOLD'
+                        ? selectedBarcode.isWarrantyActive
+                          ? 'success'
+                          : 'danger'
+                        : selectedBarcode.dealerWarranty
+                          ? selectedBarcode.dealerWarranty.isActive
+                            ? 'success'
+                            : 'danger'
+                          : 'info'
+                    }
+                  />
+                ) : undefined
+              }
               style={styles.qrCard}
             >
-              <Image
-                source={{ uri: selectedBarcode.barcodeDataUrl }}
-                style={styles.barcodeLabelImg}
-                resizeMode="contain"
-              />
+              {selectedBarcode.dealerWarranty ? (
+                <View
+                  style={[
+                    styles.alertBanner,
+                    selectedBarcode.dealerWarranty.isActive ? styles.alertSuccess : styles.alertError,
+                    { width: '100%' },
+                  ]}
+                >
+                  <Ionicons
+                    name={selectedBarcode.dealerWarranty.isActive ? 'checkmark-circle' : 'close-circle'}
+                    size={22}
+                    color={
+                      selectedBarcode.dealerWarranty.isActive
+                        ? ErpColors.successText
+                        : ErpColors.dangerText
+                    }
+                  />
+                  <View style={{ flex: 1, gap: 2 }}>
+                    <Text
+                      style={{
+                        fontSize: 13,
+                        fontWeight: '700',
+                        color: selectedBarcode.dealerWarranty.isActive
+                          ? ErpColors.successText
+                          : ErpColors.dangerText,
+                      }}
+                    >
+                      {`Owner → Dealer Warranty (${selectedBarcode.dealerWarranty.durationMonths}m): ${
+                        selectedBarcode.dealerWarranty.isActive ? 'ACTIVE' : 'EXPIRED'
+                      }`}
+                    </Text>
+                    <Text style={styles.rowSub}>
+                      {selectedBarcode.dealerWarranty.dealerName
+                        ? `${selectedBarcode.dealerWarranty.dealerName}${selectedBarcode.dealerWarranty.dealerCode ? ` (${selectedBarcode.dealerWarranty.dealerCode})` : ''} • `
+                        : ''}
+                      {formatDate(selectedBarcode.dealerWarranty.startDate)} → Valid until{' '}
+                      {formatDate(selectedBarcode.dealerWarranty.endDate)}
+                    </Text>
+                  </View>
+                </View>
+              ) : null}
+
+              {selectedBarcode.warrantyStatus ? (
+                <View
+                  style={[
+                    styles.alertBanner,
+                    selectedBarcode.warrantyStatus === 'NOT_SOLD'
+                      ? {
+                          backgroundColor: ErpColors.primarySoft,
+                          borderColor: ErpColors.primaryBorder,
+                        }
+                      : selectedBarcode.isWarrantyActive
+                        ? styles.alertSuccess
+                        : styles.alertError,
+                    { width: '100%' },
+                  ]}
+                >
+                  <Ionicons
+                    name={
+                      selectedBarcode.warrantyStatus === 'NOT_SOLD'
+                        ? 'information-circle'
+                        : selectedBarcode.isWarrantyActive
+                          ? 'checkmark-circle'
+                          : 'close-circle'
+                    }
+                    size={22}
+                    color={
+                      selectedBarcode.warrantyStatus === 'NOT_SOLD'
+                        ? ErpColors.primaryDark
+                        : selectedBarcode.isWarrantyActive
+                          ? ErpColors.successText
+                          : ErpColors.dangerText
+                    }
+                  />
+                  <View style={{ flex: 1, gap: 2 }}>
+                    <Text
+                      style={{
+                        fontSize: 13,
+                        fontWeight: '700',
+                        color:
+                          selectedBarcode.warrantyStatus === 'NOT_SOLD'
+                            ? ErpColors.primaryDark
+                            : selectedBarcode.isWarrantyActive
+                              ? ErpColors.successText
+                              : ErpColors.dangerText,
+                      }}
+                    >
+                      {selectedBarcode.isWarrantyActive
+                        ? `${selectedBarcode.dealerWarranty ? 'Dealer → Customer' : 'Shop → Customer'} Warranty: ACTIVE (${selectedBarcode.warrantyDurationMonths ?? selectedBarcode.warrantyMonths ?? ''}m • Valid until ${formatDate(selectedBarcode.warrantyEndDate)})`
+                        : selectedBarcode.warrantyStatus === 'NOT_SOLD'
+                          ? selectedBarcode.dealerWarranty
+                            ? 'Dealer → Customer Warranty: Not Started Yet (In Dealer Stock — starts on customer sale)'
+                            : 'In Main Shop Stock — Warranty starts on sale to Dealer or Customer'
+                          : selectedBarcode.warrantyStatus === 'CLAIMED'
+                            ? selectedBarcode.replacedWithSerial
+                              ? `REPLACED ALREADY — Warranty claimed & carried forward onto ${selectedBarcode.replacedWithSerial} (until ${formatDate(selectedBarcode.warrantyEndDate)})`
+                              : 'WARRANTY ALREADY CLAIMED — Replacement already issued on this battery.'
+                            : `${selectedBarcode.dealerWarranty ? 'Dealer → Customer' : 'Shop → Customer'} Warranty: EXPIRED (Ended ${formatDate(selectedBarcode.warrantyEndDate)})`}
+                    </Text>
+                    {selectedBarcode.belongsToDealer === false ? (
+                      <Text style={styles.rowSub}>
+                        {selectedBarcode.status === 'SOLD_TO_CUSTOMER'
+                          ? 'Sold by Owner / Main Shop • Dealer cannot print this barcode.'
+                          : 'Owner / Main Shop Battery • Dealer cannot print this barcode.'}
+                      </Text>
+                    ) : null}
+                  </View>
+                </View>
+              ) : null}
+
+              {!isDealer &&
+              selectedBarcode.canPrint !== false &&
+              selectedBarcode.barcodeDataUrl ? (
+                <Image
+                  source={{ uri: selectedBarcode.barcodeDataUrl }}
+                  style={styles.barcodeLabelImg}
+                  resizeMode="contain"
+                />
+              ) : null}
               <Text style={styles.rowSub}>
                 Barcode: {selectedBarcode.barcode} • Serial: {selectedBarcode.serialNumber}
               </Text>
               <View style={styles.qrActions}>
-                {Platform.OS === 'web' ? (
+                {!isDealer &&
+                selectedBarcode.canPrint !== false &&
+                Platform.OS === 'web' &&
+                selectedBarcode.barcodeDataUrl ? (
                   <ErpButton
                     title="Download PNG"
                     icon="download-outline"
                     style={{ flex: 1 }}
                     onPress={() =>
-                      handleDownloadBarcodePng(selectedBarcode.barcode, selectedBarcode.barcodeDataUrl)
+                      handleDownloadBarcodePng(
+                        selectedBarcode.barcode,
+                        selectedBarcode.barcodeDataUrl!,
+                      )
                     }
                   />
                 ) : null}
-                {selectedBarcode.printUrl ? (
+                {!isDealer && selectedBarcode.canPrint !== false && selectedBarcode.printUrl ? (
                   <ErpButton
                     title="Print Sticker"
                     icon="print-outline"
@@ -948,14 +1171,32 @@ export default function InventoryScreen() {
                 <ErpButton
                   title="Close"
                   variant="outline"
+                  style={isDealer || selectedBarcode.canPrint === false ? { flex: 1 } : undefined}
                   onPress={() => setSelectedBarcode(null)}
                 />
               </View>
             </ErpCard>
           ) : null}
 
-          <ErpCard title={`Battery Units (${units.length})`} icon="cube-outline">
-            {units.map((u) => (
+          <ErpCard
+            title={`Battery Units (${filteredUnits.length})`}
+            icon="cube-outline"
+            rightSlot={
+              <ErpButton
+                title={showAllUnits ? 'Hide' : 'Open'}
+                icon={showAllUnits ? 'chevron-up-outline' : 'chevron-down-outline'}
+                variant={showAllUnits ? 'outline' : 'primary'}
+                style={styles.smallBtn}
+                onPress={() => setShowAllUnits((v) => !v)}
+              />
+            }
+          >
+            {!showAllUnits ? (
+              <Text style={styles.rowSub}>
+                Tap &quot;Open&quot; above to view all {filteredUnits.length} battery unit records.
+              </Text>
+            ) : (
+              filteredUnits.map((u) => (
               <View key={u.id} style={styles.row}>
                 <View style={{ flex: 1, gap: 2 }}>
                   <Text style={styles.rowTitle}>
@@ -987,15 +1228,16 @@ export default function InventoryScreen() {
                     }
                   />
                   <ErpButton
-                    title="Barcode"
-                    icon="barcode-outline"
+                    title={isDealer ? 'Check Warranty' : 'Barcode'}
+                    icon={isDealer ? 'shield-checkmark-outline' : 'barcode-outline'}
                     variant="secondary"
                     style={styles.smallBtn}
                     onPress={() => void handleShowBarcode(u.serialNumber)}
                   />
                 </View>
               </View>
-            ))}
+              ))
+            )}
           </ErpCard>
         </>
       ) : null}
@@ -1192,6 +1434,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
+    flexWrap: 'wrap',
     paddingTop: 10,
     borderTopWidth: 1,
     borderTopColor: ErpColors.border,

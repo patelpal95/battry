@@ -30,6 +30,7 @@ interface DashboardData {
     totalAmount: string | number;
     paymentStatus: string;
     saleChannel: string;
+    soldAt?: string;
     customer: { fullName: string };
   }>;
   creditReminders?: Array<{
@@ -88,6 +89,12 @@ export default function DashboardScreen() {
       sub: 'Bill & activate warranty',
       icon: 'cart-outline' as const,
       route: '/(tabs)/sales',
+    },
+    {
+      label: 'Customers & Bills',
+      sub: 'Directory, bills & dues',
+      icon: 'people-outline' as const,
+      route: '/(tabs)/customers',
     },
     {
       label: 'Scan QR Warranty',
@@ -250,7 +257,7 @@ export default function DashboardScreen() {
 
           {data.creditReminders && data.creditReminders.length > 0 ? (
             <ErpCard
-              title={`Customer Credit / Baki Reminders (${data.creditReminders.length})`}
+              title={`Customer Credit Reminders (${data.creditReminders.length})`}
               subtitle={`Pending Customer Credit: ${formatCurrency(data.kpis.customerCreditDue ?? 0)}`}
               icon="alarm-outline"
             >
@@ -322,38 +329,63 @@ export default function DashboardScreen() {
             </ErpCard>
           ) : null}
 
-          {data.recentSales && data.recentSales.length > 0 ? (
-            <ErpCard title="Recent Invoices" subtitle="Latest retail transactions" icon="receipt-outline">
-              {data.recentSales.map((sale) => {
-                const initials = sale.customer.fullName
-                  .split(' ')
-                  .map((w) => w[0])
-                  .join('')
-                  .slice(0, 2)
-                  .toUpperCase();
-                return (
-                  <View key={sale.id} style={styles.listRow}>
-                    <View style={styles.avatar}>
-                      <Text style={styles.avatarText}>{initials}</Text>
-                    </View>
-                    <View style={{ flex: 1 }}>
-                      <Text style={styles.rowTitle}>{sale.invoiceNumber}</Text>
-                      <Text style={styles.rowSub}>
-                        {sale.customer.fullName} • {sale.saleChannel}
-                      </Text>
-                    </View>
-                    <View style={{ alignItems: 'flex-end', gap: 4 }}>
-                      <Text style={styles.amount}>{formatCurrency(sale.totalAmount)}</Text>
-                      <StatusPill
-                        label={sale.paymentStatus}
-                        tone={sale.paymentStatus === 'PAID' ? 'success' : 'warning'}
-                      />
-                    </View>
+          <ErpCard
+            title="Business Analytics • Monthly Selling Ratio"
+            subtitle="Monthly sales share (%) & revenue trend"
+            icon="bar-chart-outline"
+          >
+            {(() => {
+              const salesList = data.recentSales ?? [];
+              if (salesList.length === 0) {
+                return <Text style={styles.rowSub}>No monthly sales data recorded yet.</Text>;
+              }
+              const monthMap = new Map<string, { label: string; sortKey: string; total: number; count: number }>();
+              for (const sale of salesList) {
+                const d = new Date(sale.soldAt ?? Date.now());
+                if (Number.isNaN(d.getTime())) continue;
+                const y = d.getFullYear();
+                const m = d.getMonth();
+                const key = `${y}-${String(m + 1).padStart(2, '0')}`;
+                const label = d.toLocaleDateString('en-IN', { month: 'short', year: '2-digit' });
+                const prev = monthMap.get(key) ?? { label, sortKey: key, total: 0, count: 0 };
+                prev.total += Number(sale.totalAmount ?? 0);
+                prev.count += 1;
+                monthMap.set(key, prev);
+              }
+              const months = Array.from(monthMap.values())
+                .sort((a, b) => a.sortKey.localeCompare(b.sortKey))
+                .slice(-6);
+              if (months.length === 0) {
+                return <Text style={styles.rowSub}>No dated sales available for chart.</Text>;
+              }
+              const maxTotal = Math.max(1, ...months.map((m) => m.total));
+              const grandTotal = Math.max(
+                1,
+                months.reduce((sum, m) => sum + m.total, 0),
+              );
+              return (
+                <View style={styles.chartWrap}>
+                  <View style={styles.chartBarsRow}>
+                    {months.map((m) => {
+                      const barPct = Math.max(12, Math.round((m.total / maxTotal) * 100));
+                      const sharePct = Math.round((m.total / grandTotal) * 100);
+                      return (
+                        <View key={m.sortKey} style={styles.chartCol}>
+                          <Text style={styles.chartPct}>{sharePct}%</Text>
+                          <View style={styles.chartTrack}>
+                            <View style={[styles.chartFill, { height: `${barPct}%` }]} />
+                          </View>
+                          <Text style={styles.chartMonth}>{m.label}</Text>
+                          <Text style={styles.chartAmt}>{formatCurrency(m.total)}</Text>
+                          <Text style={styles.chartCount}>{m.count} bills</Text>
+                        </View>
+                      );
+                    })}
                   </View>
-                );
-              })}
-            </ErpCard>
-          ) : null}
+                </View>
+              );
+            })()}
+          </ErpCard>
         </>
       ) : null}
     </ErpScreen>
@@ -382,6 +414,55 @@ const styles = StyleSheet.create({
     fontSize: 22,
     fontWeight: '800',
     color: '#FFFFFF',
+  },
+  chartWrap: {
+    paddingTop: 8,
+  },
+  chartBarsRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+    justifyContent: 'space-around',
+    gap: 10,
+  },
+  chartCol: {
+    flex: 1,
+    alignItems: 'center',
+    gap: 4,
+  },
+  chartPct: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: ErpColors.primaryDark,
+  },
+  chartTrack: {
+    width: '100%',
+    maxWidth: 42,
+    height: 120,
+    backgroundColor: ErpColors.primarySoft,
+    borderRadius: 10,
+    justifyContent: 'flex-end',
+    overflow: 'hidden',
+    borderWidth: 1,
+    borderColor: ErpColors.primaryBorder,
+  },
+  chartFill: {
+    width: '100%',
+    backgroundColor: ErpColors.primary,
+    borderRadius: 8,
+  },
+  chartMonth: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: ErpColors.textPrimary,
+  },
+  chartAmt: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: ErpColors.textSecondary,
+  },
+  chartCount: {
+    fontSize: 10,
+    color: ErpColors.textMuted,
   },
   heroSub: {
     fontSize: 13,

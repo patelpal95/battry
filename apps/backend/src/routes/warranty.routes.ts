@@ -7,7 +7,7 @@ import {
   requireRole,
   type AuthenticatedRequest,
 } from '../middleware/auth';
-import { HttpError, addMonths, asyncHandler, generateDocNumber } from '../utils/codes';
+import { HttpError, addMonths, asyncHandler, generateDocNumber, resolveUnitIdByCode } from '../utils/codes';
 
 const warrantyRouter = Router();
 
@@ -147,6 +147,8 @@ warrantyRouter.get(
     const where: Record<string, unknown> = {};
     if (req.user!.role === USER_ROLES.DEALER && req.user!.dealerId) {
       where.sale = { dealerId: req.user!.dealerId };
+    } else {
+      where.sale = { dealerId: null };
     }
     if (q) {
       where.OR = [
@@ -197,57 +199,83 @@ warrantyRouter.get(
     }
 
     const now = new Date();
-    await prisma.warranty.updateMany({
-      where: { status: 'ACTIVE', endDate: { lt: now } },
-      data: { status: 'EXPIRED' },
-    });
+    const resolvedUnitId = await resolveUnitIdByCode(prisma, q);
 
-    const unit = await prisma.batteryUnit.findFirst({
-      where: {
-        OR: [
-          { serialNumber: { equals: q, mode: 'insensitive' } },
-          { barcode: { equals: q, mode: 'insensitive' } },
-          { qrCodeId: { equals: q, mode: 'insensitive' } },
-        ],
-      },
-      orderBy: { soldAt: 'desc' },
-      include: {
-        product: { include: { company: true } },
-        warranty: {
+    const unit = resolvedUnitId
+      ? await prisma.batteryUnit.findUnique({
+          where: { id: resolvedUnitId },
           include: {
-            customer: true,
-            sale: {
+            product: { include: { company: true } },
+            dealer: { select: { id: true, name: true, code: true } },
+            transferItem: {
               include: {
-                invoice: { select: { id: true } },
-                payments: { orderBy: { paidAt: 'desc' } },
-                items: {
+                transfer: { select: { transferNumber: true, transferredAt: true } },
+              },
+            },
+            warranty: {
+              include: {
+                customer: true,
+                sale: {
                   include: {
-                    product: { include: { company: true } },
-                    units: { select: { id: true, serialNumber: true, barcode: true } },
+                    invoice: { select: { id: true } },
+                    payments: { orderBy: { paidAt: 'desc' } },
+                    items: {
+                      include: {
+                        product: { include: { company: true } },
+                        units: { select: { id: true, serialNumber: true, barcode: true } },
+                      },
+                    },
                   },
+                },
+                claims: {
+                  orderBy: { claimedAt: 'desc' },
+                  include: { replacementUnit: { select: { serialNumber: true, qrCodeId: true } } },
                 },
               },
             },
-            claims: {
-              orderBy: { claimedAt: 'desc' },
-              include: { replacementUnit: { select: { serialNumber: true, qrCodeId: true } } },
-            },
           },
-        },
-      },
-    });
+        })
+      : null;
 
     if (!unit) {
       throw new HttpError(404, `No battery found for Barcode or Serial Number "${q}"`);
     }
 
-    const dealerWarranty =
+    const rawDealerWarranty =
       req.user!.role !== USER_ROLES.DEALER || unit.dealerId === req.user!.dealerId
         ? resolveDealerOwnerWarranty(unit)
         : null;
+    const dealerWarranty = rawDealerWarranty
+      ? {
+          ...rawDealerWarranty,
+          dealerName: unit.dealer?.name ?? null,
+          dealerCode: unit.dealer?.code ?? null,
+          transferNumber: unit.transferItem?.transfer?.transferNumber ?? null,
+          transferredAt: unit.transferItem?.transfer?.transferredAt ?? null,
+        }
+      : null;
 
     const w = unit.warranty;
     if (!w) {
+      const noCustomerDecision = dealerWarranty
+        ? dealerWarranty.isActive
+          ? {
+              canProvideWarranty: true,
+              decisionCode: 'DEALER_WARRANTY_ACTIVE',
+              message: `OWNER → DEALER WARRANTY IS ACTIVE (${dealerWarranty.durationMonths} Months, valid until ${dealerWarranty.endDate.toDateString()}). Dealer → Customer retail warranty starts separately when Dealer sells to a customer.`,
+            }
+          : {
+              canProvideWarranty: false,
+              decisionCode: 'DEALER_WARRANTY_EXPIRED',
+              message: `OWNER → DEALER WARRANTY EXPIRED on ${dealerWarranty.endDate.toDateString()}. Dealer has not sold this battery to a retail customer.`,
+            }
+        : {
+            canProvideWarranty: false,
+            decisionCode: 'IN_SHOP_STOCK',
+            message:
+              'Battery is still in Main Shop Stock. Warranty starts when sold to a Dealer or retail Customer.',
+          };
+
       res.json({
         success: true,
         data: {
@@ -264,11 +292,7 @@ warrantyRouter.get(
           customer: null,
           sale: null,
           warranty: null,
-          decision: {
-            canProvideWarranty: false,
-            decisionCode: 'NOT_SOLD',
-            message: 'Battery is still in shop or dealer stock. Warranty starts only after customer purchase.',
-          },
+          decision: noCustomerDecision,
         },
       });
       return;
@@ -281,7 +305,8 @@ warrantyRouter.get(
 
     const replacedClaim = w.claims.find((c) => c.status === 'REPLACED' && c.replacementUnit);
     const hideOtherStoreCustomer =
-      req.user!.role === USER_ROLES.DEALER && w.sale.dealerId !== req.user!.dealerId;
+      (req.user!.role === USER_ROLES.DEALER && w.sale.dealerId !== req.user!.dealerId) ||
+      (req.user!.role !== USER_ROLES.DEALER && w.sale.dealerId !== null);
 
     res.json({
       success: true,
@@ -296,17 +321,10 @@ warrantyRouter.get(
           product: unit.product,
         },
         dealerWarranty,
-        customer: hideOtherStoreCustomer
-          ? {
-              id: w.customer.id,
-              fullName: 'Other Store Customer (Protected)',
-              phone: 'Protected',
-              email: null,
-              address: null,
-              vehicleNumber: null,
-            }
-          : w.customer,
-        sale: {
+        customer: hideOtherStoreCustomer ? null : w.customer,
+        sale: hideOtherStoreCustomer
+          ? null
+          : {
           id: w.sale.id,
           invoiceId: w.sale.invoice?.id ?? null,
           invoiceNumber: w.sale.invoiceNumber,
@@ -382,7 +400,7 @@ warrantyRouter.get(
     const where =
       req.user!.role === USER_ROLES.DEALER && req.user!.dealerId
         ? { warranty: { sale: { dealerId: req.user!.dealerId } } }
-        : {};
+        : { warranty: { sale: { dealerId: null } } };
 
     const claims = await prisma.warrantyClaim.findMany({
       where,
@@ -607,34 +625,31 @@ warrantyRouter.get(
       throw new HttpError(400, 'Battery barcode or serial number is required');
     }
 
-    const unit = await prisma.batteryUnit.findFirst({
-      where: {
-        OR: [
-          { serialNumber: { equals: q, mode: 'insensitive' } },
-          { barcode: { equals: q, mode: 'insensitive' } },
-          { qrCodeId: { equals: q, mode: 'insensitive' } },
-        ],
-      },
-      include: {
-        product: { include: { company: true } },
-        dealer: { select: { id: true, name: true, code: true, phone: true } },
-        transferItem: {
+    const resolvedUnitId = await resolveUnitIdByCode(prisma, q);
+    const unit = resolvedUnitId
+      ? await prisma.batteryUnit.findUnique({
+          where: { id: resolvedUnitId },
           include: {
-            transfer: { select: { id: true, transferNumber: true, transferredAt: true } },
+            product: { include: { company: true } },
+            dealer: { select: { id: true, name: true, code: true, phone: true } },
+            transferItem: {
+              include: {
+                transfer: { select: { id: true, transferNumber: true, transferredAt: true } },
+              },
+            },
+            warranty: {
+              select: {
+                warrantyNumber: true,
+                status: true,
+                startDate: true,
+                endDate: true,
+                durationMonths: true,
+                sale: { select: { dealerId: true, invoiceNumber: true, soldAt: true } },
+              },
+            },
           },
-        },
-        warranty: {
-          select: {
-            warrantyNumber: true,
-            status: true,
-            startDate: true,
-            endDate: true,
-            durationMonths: true,
-            sale: { select: { dealerId: true, invoiceNumber: true, soldAt: true } },
-          },
-        },
-      },
-    });
+        })
+      : null;
 
     if (!unit) {
       throw new HttpError(404, `No battery found for "${q}"`);

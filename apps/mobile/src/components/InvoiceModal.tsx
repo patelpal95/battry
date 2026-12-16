@@ -155,11 +155,6 @@ export function InvoiceModal({
                     <Text style={styles.sub}>
                       {item.product.company.name} • {formatCurrency(item.unitPrice)} each
                     </Text>
-                    {item.units.length > 0 ? (
-                      <Text style={styles.sub}>
-                        Barcodes: {item.units.map((u) => u.barcode || u.serialNumber).join(', ')}
-                      </Text>
-                    ) : null}
                   </View>
                   <Text style={styles.bold}>{formatCurrency(item.lineTotal)}</Text>
                 </View>
@@ -202,7 +197,8 @@ export function InvoiceModal({
                             <StatusPill label={b.warrantyStatus || 'ACTIVE'} tone="success" />
                           </View>
                           <Text style={styles.sub}>
-                            Barcode: <Text style={styles.codeVal}>{b.barcode}</Text> • Serial: {b.serialNumber}
+                            Serial Number: <Text style={styles.codeVal}>{b.serialNumber}</Text>
+                            {b.barcode && b.barcode !== b.serialNumber ? ` • Barcode: ${b.barcode}` : ''}
                           </Text>
                           {b.warrantyNumber ? (
                             <Text style={styles.sub}>
@@ -249,7 +245,7 @@ export function InvoiceModal({
               </View>
               <View style={styles.tRow}>
                 <Text style={styles.sub}>
-                  {remaining > 0 ? 'Credit / Balance Due (Baki)' : 'Balance Due'}
+                  {remaining > 0 ? 'Credit / Balance Due' : 'Balance Due'}
                 </Text>
                 <StatusPill
                   label={remaining > 0 ? `Credit Due ${formatCurrency(remaining)}` : 'PAID IN FULL'}
@@ -280,18 +276,6 @@ export function InvoiceModal({
                     </View>
                     <Text style={styles.bold}>{formatCurrency(p.amount)}</Text>
                   </View>
-                ))}
-              </View>
-            ) : null}
-
-            {showBarcodes && s.warranties.length > 0 ? (
-              <View style={styles.sectionBox}>
-                <Text style={styles.secLbl}>Activated Warranties ({s.warranties.length})</Text>
-                {s.warranties.map((w) => (
-                  <Text key={w.id} style={styles.sub}>
-                    {w.warrantyNumber} ({w.batteryUnit.serialNumber}) • {w.durationMonths}m until{' '}
-                    {formatDate(w.endDate)}
-                  </Text>
                 ))}
               </View>
             ) : null}

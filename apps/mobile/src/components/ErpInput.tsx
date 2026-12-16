@@ -37,6 +37,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 13,
     paddingVertical: 11,
     minHeight: 44,
+    includeFontPadding: false,
     fontSize: 14,
     fontWeight: '500',
     color: ErpColors.textPrimary,

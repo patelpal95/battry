@@ -290,19 +290,23 @@ model PurchaseItem {
 }
 
 model DealerTransfer {
-  id             String               @id @default(cuid())
-  transferNumber String               @unique
-  dealerId       String
-  dealer         Dealer               @relation(fields: [dealerId], references: [id], onDelete: Restrict)
-  createdById    String
-  createdBy      User                 @relation(fields: [createdById], references: [id], onDelete: Restrict)
-  totalAmount    Decimal              @db.Decimal(12, 2)
-  notes          String?
-  transferredAt  DateTime             @default(now())
-  items          DealerTransferItem[]
-  stockRequest   DealerStockRequest?
-  createdAt      DateTime             @default(now())
-  updatedAt      DateTime             @updatedAt
+  id               String               @id @default(cuid())
+  transferNumber   String               @unique
+  dealerId         String
+  dealer           Dealer               @relation(fields: [dealerId], references: [id], onDelete: Restrict)
+  createdById      String
+  createdBy        User                 @relation(fields: [createdById], references: [id], onDelete: Restrict)
+  totalAmount      Decimal              @db.Decimal(12, 2)
+  paidAmount       Decimal              @default(0) @db.Decimal(12, 2)
+  paymentMethod    PaymentMethod        @default(CREDIT)
+  paymentReference String?
+  notes            String?
+  transferredAt    DateTime             @default(now())
+  items            DealerTransferItem[]
+  payments         Payment[]
+  stockRequest     DealerStockRequest?
+  createdAt        DateTime             @default(now())
+  updatedAt        DateTime             @updatedAt
 
   @@index([dealerId])
 }
@@ -331,8 +335,10 @@ model DealerStockRequest {
   requestedBy   User                     @relation("DealerRequestCreatedBy", fields: [requestedById], references: [id], onDelete: Restrict)
   reviewedById  String?
   reviewedBy    User?                    @relation("DealerRequestReviewedBy", fields: [reviewedById], references: [id], onDelete: SetNull)
-  status        StockRequestStatus       @default(PENDING)
-  notes         String?
+  status             StockRequestStatus       @default(PENDING)
+  paymentMethod      PaymentMethod            @default(CREDIT)
+  proposedPaidAmount Decimal                  @default(0) @db.Decimal(12, 2)
+  notes              String?
   reviewNotes   String?
   transferId    String?                  @unique
   transfer      DealerTransfer?          @relation(fields: [transferId], references: [id], onDelete: SetNull)
@@ -482,6 +488,8 @@ model Payment {
   sale          Sale?            @relation(fields: [saleId], references: [id], onDelete: SetNull)
   purchaseId    String?
   purchase      Purchase?        @relation(fields: [purchaseId], references: [id], onDelete: SetNull)
+  transferId    String?
+  transfer      DealerTransfer?  @relation(fields: [transferId], references: [id], onDelete: SetNull)
   dealerId      String?
   dealer        Dealer?          @relation(fields: [dealerId], references: [id], onDelete: SetNull)
   supplierId    String?

@@ -9,10 +9,12 @@ import {
 } from '../middleware/auth';
 import {
   HttpError,
+  addMonths,
   asyncHandler,
   buildRequestOrigin,
   generateBarcodeDataUrl,
   generatePermanentQrId,
+  resolveUnitIdByCode,
 } from '../utils/codes';
 
 const catalogRouter = Router();
@@ -167,10 +169,33 @@ catalogRouter.get(
       where,
       orderBy: { createdAt: 'desc' },
       take: 250,
-      include: {
+      select: {
+        id: true,
+        serialNumber: true,
+        barcode: true,
+        qrCodeId: true,
+        status: true,
+        locationType: true,
+        dealerId: true,
+        warrantyMonths: true,
+        dealerWarrantyMonths: true,
+        dealerWarrantyStartDate: true,
+        dealerWarrantyEndDate: true,
+        transferredToDealerAt: true,
+        soldAt: true,
+        createdAt: true,
         product: { include: { company: true } },
         dealer: { select: { id: true, name: true, code: true } },
-        warranty: true,
+        warranty: {
+          select: {
+            id: true,
+            warrantyNumber: true,
+            status: true,
+            durationMonths: true,
+            startDate: true,
+            endDate: true,
+          },
+        },
       },
     });
     res.json({ success: true, data: units });
@@ -199,14 +224,6 @@ catalogRouter.get(
 
     if (!unit) {
       throw new HttpError(404, `No battery unit found for serial or QR code "${code}"`);
-    }
-
-    if (
-      req.user!.role === USER_ROLES.DEALER &&
-      unit.dealerId !== req.user!.dealerId &&
-      unit.locationType !== 'CUSTOMER'
-    ) {
-      throw new HttpError(403, 'You can only inspect units assigned to your dealer stock');
     }
 
     res.json({ success: true, data: unit });
@@ -255,29 +272,91 @@ catalogRouter.get(
 catalogRouter.get(
   '/units/:code/barcode',
   authenticateToken,
-  asyncHandler(async (req, res) => {
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
     const code = String(req.params.code).trim();
-    const unit = await prisma.batteryUnit.findFirst({
-      where: {
-        OR: [
-          { id: code },
-          { serialNumber: { equals: code, mode: 'insensitive' } },
-          { barcode: { equals: code, mode: 'insensitive' } },
-          { qrCodeId: { equals: code, mode: 'insensitive' } },
-        ],
-      },
-      include: { product: { include: { company: true } } },
-    });
+    const resolvedUnitId = await resolveUnitIdByCode(prisma, code);
+    const unit = resolvedUnitId
+      ? await prisma.batteryUnit.findUnique({
+          where: { id: resolvedUnitId },
+          include: {
+            product: { include: { company: true } },
+            dealer: { select: { id: true, name: true, code: true } },
+            warranty: {
+              select: {
+                warrantyNumber: true,
+                status: true,
+                durationMonths: true,
+                startDate: true,
+                endDate: true,
+                claims: {
+                  where: { status: 'REPLACED' },
+                  orderBy: { claimedAt: 'desc' },
+                  take: 1,
+                  select: {
+                    replacementUnit: { select: { serialNumber: true, barcode: true } },
+                  },
+                },
+              },
+            },
+          },
+        })
+      : null;
 
     if (!unit) {
       throw new HttpError(404, 'Battery unit not found');
     }
 
+    const now = new Date();
+    const isDealer = req.user!.role === USER_ROLES.DEALER;
+    const belongsToDealer = isDealer ? unit.dealerId === req.user!.dealerId : true;
+    // Dealers cannot print standalone barcode stickers (especially Owner/sold batteries)
+    const canPrint = !isDealer;
+
+    const isWarrantyActive = Boolean(
+      unit.warranty && unit.warranty.status === 'ACTIVE' && unit.warranty.endDate >= now,
+    );
+    const warrantyStatus = unit.warranty
+      ? isWarrantyActive
+        ? 'ACTIVE'
+        : unit.warranty.status === 'CLAIMED'
+          ? 'CLAIMED'
+          : 'EXPIRED'
+      : 'NOT_SOLD';
+
     const barcode = unit.barcode || unit.serialNumber;
-    const barcodeDataUrl = await generateBarcodeDataUrl(barcode);
+    const barcodeDataUrl =
+      canPrint || belongsToDealer ? await generateBarcodeDataUrl(barcode) : null;
     const origin = buildRequestOrigin(req);
     const publicWarrantyUrl = `${origin}/warranty/${encodeURIComponent(barcode)}`;
-    const printUrl = `${origin}/barcodes/print?codes=${encodeURIComponent(barcode)}&title=${encodeURIComponent(unit.product.name)}&brand=${encodeURIComponent(unit.product.company.name)}&warranty=${encodeURIComponent(String(unit.warrantyMonths ?? unit.product.warrantyMonths))}`;
+    const printUrl = canPrint
+      ? `${origin}/barcodes/print?codes=${encodeURIComponent(barcode)}&title=${encodeURIComponent(unit.product.name)}&brand=${encodeURIComponent(unit.product.company.name)}&warranty=${encodeURIComponent(String(unit.warrantyMonths ?? unit.product.warrantyMonths))}`
+      : null;
+
+    const replacedWithSerial =
+      unit.warranty?.claims?.[0]?.replacementUnit?.barcode ||
+      unit.warranty?.claims?.[0]?.replacementUnit?.serialNumber ||
+      null;
+
+    const dealerWarrantyStart = unit.dealerWarrantyStartDate ?? unit.transferredToDealerAt;
+    const dealerWarrantyMonths =
+      unit.dealerWarrantyMonths ?? unit.warrantyMonths ?? unit.product.warrantyMonths;
+    const dealerWarrantyEnd = dealerWarrantyStart
+      ? unit.dealerWarrantyEndDate ?? addMonths(dealerWarrantyStart, dealerWarrantyMonths)
+      : null;
+    const showDealerWarranty =
+      Boolean(dealerWarrantyStart && dealerWarrantyEnd) &&
+      (!isDealer || unit.dealerId === req.user!.dealerId);
+    const dealerWarranty =
+      showDealerWarranty && dealerWarrantyStart && dealerWarrantyEnd
+        ? {
+            isActive: dealerWarrantyEnd >= now,
+            durationMonths: dealerWarrantyMonths,
+            startDate: dealerWarrantyStart,
+            endDate: dealerWarrantyEnd,
+            dealerName: unit.dealer?.name ?? null,
+            dealerCode: unit.dealer?.code ?? null,
+          }
+        : null;
 
     res.json({
       success: true,
@@ -285,6 +364,11 @@ catalogRouter.get(
         serialNumber: unit.serialNumber,
         barcode,
         qrCodeId: unit.qrCodeId,
+        status: unit.status,
+        locationType: unit.locationType,
+        belongsToDealer,
+        isSoldByOwner: unit.status === 'SOLD_TO_CUSTOMER' && !unit.dealerId,
+        canPrint,
         barcodeDataUrl,
         publicWarrantyUrl,
         printUrl,
@@ -293,6 +377,14 @@ catalogRouter.get(
         capacityAh: unit.product.capacityAh,
         voltage: unit.product.voltage,
         warrantyMonths: unit.warrantyMonths ?? unit.product.warrantyMonths,
+        warrantyStatus,
+        isWarrantyActive,
+        replacedWithSerial,
+        warrantyNumber: unit.warranty?.warrantyNumber ?? null,
+        warrantyDurationMonths: unit.warranty?.durationMonths ?? null,
+        warrantyStartDate: unit.warranty?.startDate ?? null,
+        warrantyEndDate: unit.warranty?.endDate ?? null,
+        dealerWarranty,
       },
     });
   }),
@@ -302,7 +394,7 @@ catalogRouter.get(
 catalogRouter.post(
   '/barcodes/generate',
   authenticateToken,
-  requireRole(USER_ROLES.ADMIN, USER_ROLES.STAFF),
+  requireRole(USER_ROLES.ADMIN),
   asyncHandler(async (req: AuthenticatedRequest, res) => {
     const productId = req.body?.productId ? String(req.body.productId).trim() : '';
     const rawPrefix = req.body?.prefix ? String(req.body.prefix).trim() : '';

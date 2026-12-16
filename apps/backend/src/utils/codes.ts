@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import type { PrismaClient } from '@prisma/client';
 import bwipjs from 'bwip-js';
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import QRCode from 'qrcode';
@@ -111,6 +112,50 @@ export function addMonths(date: Date, months: number): Date {
   const result = new Date(date);
   result.setMonth(result.getMonth() + months);
   return result;
+}
+
+export function cleanBarcodeInput(raw: string): string {
+  return raw.replace(/[\r\n\t\0]/g, '').trim();
+}
+
+/**
+ * Resolves a BatteryUnit.id quickly using exact indexed lookup first, then falls back
+ * to punctuation-stripped matching (e.g. if a 1D scanner dropped hyphens/spaces).
+ */
+export async function resolveUnitIdByCode(
+  prisma: PrismaClient,
+  rawCode: string,
+): Promise<string | null> {
+  const clean = cleanBarcodeInput(rawCode);
+  if (!clean) return null;
+
+  const exact = await prisma.batteryUnit.findFirst({
+    where: {
+      OR: [
+        { id: clean },
+        { serialNumber: { equals: clean, mode: 'insensitive' } },
+        { barcode: { equals: clean, mode: 'insensitive' } },
+        { qrCodeId: { equals: clean, mode: 'insensitive' } },
+      ],
+    },
+    orderBy: { soldAt: 'desc' },
+    select: { id: true },
+  });
+  if (exact) return exact.id;
+
+  const compact = clean.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+  if (compact.length < 6) return null;
+
+  const rows = await prisma.$queryRaw<Array<{ id: string }>>`
+    SELECT id
+    FROM "BatteryUnit"
+    WHERE REGEXP_REPLACE(UPPER(COALESCE("barcode", '')), '[^A-Z0-9]', '', 'g') = ${compact}
+       OR REGEXP_REPLACE(UPPER("serialNumber"), '[^A-Z0-9]', '', 'g') = ${compact}
+       OR REGEXP_REPLACE(UPPER("qrCodeId"), '[^A-Z0-9]', '', 'g') = ${compact}
+    ORDER BY "soldAt" DESC NULLS LAST
+    LIMIT 1
+  `;
+  return rows[0]?.id ?? null;
 }
 
 export function asyncHandler(

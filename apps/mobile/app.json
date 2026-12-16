@@ -17,7 +17,8 @@
         "backgroundImage": "./assets/images/android-icon-background.png",
         "monochromeImage": "./assets/images/android-icon-monochrome.png"
       },
-      "predictiveBackGestureEnabled": false
+      "predictiveBackGestureEnabled": false,
+      "softwareKeyboardLayoutMode": "resize"
     },
     "web": {
       "output": "single",
@@ -29,6 +30,12 @@
         "expo-camera",
         {
           "cameraPermission": "Allow BatteryPro ERP to scan battery QR codes for warranty and stock lookup."
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Allow BatteryPro ERP to read battery barcode and QR photos from your gallery."
         }
       ],
       [

@@ -125,13 +125,20 @@ dashboardRouter.get(
         include: { company: true },
       }),
       prisma.dealerStock.aggregate({ _sum: { quantity: true } }),
-      prisma.warranty.count({ where: { status: 'ACTIVE' } }),
-      prisma.warrantyClaim.count({ where: { status: { in: ['PENDING', 'APPROVED'] } } }),
-      prisma.sale.aggregate({ _sum: { totalAmount: true, paidAmount: true }, _count: true }),
+      prisma.warranty.count({ where: { status: 'ACTIVE', sale: { dealerId: null } } }),
+      prisma.warrantyClaim.count({
+        where: { status: { in: ['PENDING', 'APPROVED'] }, warranty: { sale: { dealerId: null } } },
+      }),
+      prisma.sale.aggregate({
+        where: { dealerId: null },
+        _sum: { totalAmount: true, paidAmount: true },
+        _count: true,
+      }),
       prisma.purchase.aggregate({ _sum: { totalAmount: true, paidAmount: true }, _count: true }),
       prisma.dealer.aggregate({ _sum: { outstandingBalance: true }, _count: true }),
       prisma.supplier.aggregate({ _sum: { outstandingPayable: true } }),
       prisma.sale.findMany({
+        where: { dealerId: null },
         orderBy: { soldAt: 'desc' },
         take: 6,
         include: {
@@ -146,7 +153,7 @@ dashboardRouter.get(
       }),
       prisma.invoice.findMany({
         where: {
-          sale: { paymentStatus: { in: ['PARTIAL', 'UNPAID'] } },
+          sale: { dealerId: null, paymentStatus: { in: ['PARTIAL', 'UNPAID'] } },
         },
         orderBy: [{ dueDate: 'asc' }, { issuedAt: 'asc' }],
         take: 15,

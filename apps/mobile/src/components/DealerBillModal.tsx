@@ -11,6 +11,9 @@ export interface DealerBillDetail {
   id: string;
   transferNumber: string;
   totalAmount: string | number;
+  paidAmount?: string | number;
+  paymentMethod?: string;
+  paymentReference?: string | null;
   notes?: string | null;
   transferredAt: string;
   dealer: {
@@ -127,11 +130,6 @@ export function DealerBillModal({
                       {item.product.company?.name ? `${item.product.company.name} • ` : ''}
                       {item.quantity} × {formatCurrency(item.unitPrice)} (Wholesale)
                     </Text>
-                    {item.units.length > 0 ? (
-                      <Text style={styles.sub}>
-                        Barcodes: {item.units.map((u) => u.barcode || u.serialNumber).join(', ')}
-                      </Text>
-                    ) : null}
                   </View>
                   <Text style={styles.bold}>{formatCurrency(item.lineTotal)}</Text>
                 </View>
@@ -172,8 +170,8 @@ export function DealerBillModal({
                           {idx + 1}. {u.productName}
                         </Text>
                         <Text style={styles.sub}>
-                          Barcode: {u.barcode || u.serialNumber} • Serial: {u.serialNumber} • QR:{' '}
-                          {u.qrCodeId}
+                          Serial Number: {u.serialNumber}
+                          {u.barcode && u.barcode !== u.serialNumber ? ` • Barcode: ${u.barcode}` : ''}
                         </Text>
                         {u.dealerWarrantyEndDate ? (
                           <Text style={styles.sub}>
@@ -203,6 +201,31 @@ export function DealerBillModal({
                 <Text style={styles.grandLabel}>Dealer Stock Bill Total</Text>
                 <Text style={styles.grandVal}>{formatCurrency(bill.totalAmount)}</Text>
               </View>
+              {(() => {
+                const totalNum = Number(bill.totalAmount ?? 0);
+                const paidNum = Number(bill.paidAmount ?? 0);
+                const creditDue = Math.max(0, Number((totalNum - paidNum).toFixed(2)));
+                return (
+                  <>
+                    <View style={styles.totalRow}>
+                      <Text style={styles.sub}>
+                        Paid Now ({bill.paymentMethod ?? (paidNum > 0 ? 'CASH' : 'CREDIT')})
+                      </Text>
+                      <Text style={styles.bold}>{formatCurrency(paidNum)}</Text>
+                    </View>
+                    <View style={styles.totalRow}>
+                      <Text style={styles.sub}>Credit / Balance Due</Text>
+                      <StatusPill
+                        label={creditDue > 0 ? `Credit Due ${formatCurrency(creditDue)}` : 'PAID IN FULL'}
+                        tone={creditDue > 0 ? 'warning' : 'success'}
+                      />
+                    </View>
+                    {bill.paymentReference ? (
+                      <Text style={styles.sub}>Payment Ref: {bill.paymentReference}</Text>
+                    ) : null}
+                  </>
+                );
+              })()}
               {bill.dealer.outstandingBalance !== undefined ? (
                 <Text style={styles.sub}>
                   Current Dealer Account Outstanding Balance:{' '}

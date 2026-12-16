@@ -29,6 +29,15 @@ function getDealerCustomerScope(dealerId: string): Prisma.CustomerWhereInput {
   };
 }
 
+function getShopCustomerScope(): Prisma.CustomerWhereInput {
+  return {
+    OR: [
+      { createdByDealerId: null },
+      { sales: { some: { dealerId: null } } },
+    ],
+  };
+}
+
 function buildCustomerCountInclude(dealerId?: string) {
   return dealerId
     ? {
@@ -37,7 +46,12 @@ function buildCustomerCountInclude(dealerId?: string) {
           warranties: { where: { sale: { dealerId } } },
         },
       }
-    : { select: { sales: true, warranties: true } };
+    : {
+        select: {
+          sales: { where: { dealerId: null } },
+          warranties: { where: { sale: { dealerId: null } } },
+        },
+      };
 }
 
 function buildCustomerSearchWhere(q: string, dealerId?: string): Prisma.CustomerWhereInput | undefined {
@@ -49,7 +63,7 @@ function buildCustomerSearchWhere(q: string, dealerId?: string): Prisma.Customer
       {
         warranties: {
           some: {
-            ...(dealerId ? { sale: { dealerId } } : {}),
+            sale: dealerId ? { dealerId } : { dealerId: null },
             batteryUnit: {
               OR: [
                 { barcode: { contains: q, mode: 'insensitive' } },
@@ -149,6 +163,110 @@ async function upsertCustomerForActor(
     include: { _count: buildCustomerCountInclude() },
   });
 }
+
+function parsePaymentMethod(raw: unknown, fallback: PaymentMethod = 'CREDIT'): PaymentMethod {
+  const upper = String(raw ?? fallback).toUpperCase();
+  return ['CASH', 'UPI', 'CARD', 'BANK_TRANSFER', 'CREDIT'].includes(upper)
+    ? (upper as PaymentMethod)
+    : fallback;
+}
+
+// Live Shop / Dealer Available Cash & Balance Summary
+operationsRouter.get(
+  '/shop-balance',
+  authenticateToken,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    if (user.role === USER_ROLES.DEALER) {
+      if (!user.dealerId) {
+        res.json({
+          success: true,
+          data: {
+            role: user.role,
+            totalInflow: 0,
+            totalOutflow: 0,
+            availableBalance: 0,
+            outstandingPayable: 0,
+            creditLimit: 0,
+          },
+        });
+        return;
+      }
+
+      const [dealer, inflowAgg, outflowAgg] = await Promise.all([
+        prisma.dealer.findUnique({ where: { id: user.dealerId } }),
+        prisma.payment.aggregate({
+          where: {
+            direction: 'CUSTOMER_PAYMENT',
+            sale: { dealerId: user.dealerId },
+          },
+          _sum: { amount: true },
+        }),
+        prisma.payment.aggregate({
+          where: {
+            direction: 'DEALER_PAYMENT',
+            dealerId: user.dealerId,
+          },
+          _sum: { amount: true },
+        }),
+      ]);
+
+      const totalInflow = Number(inflowAgg._sum.amount ?? 0);
+      const totalOutflow = Number(outflowAgg._sum.amount ?? 0);
+      const availableBalance = Number((totalInflow - totalOutflow).toFixed(2));
+
+      res.json({
+        success: true,
+        data: {
+          role: user.role,
+          totalInflow,
+          totalOutflow,
+          availableBalance,
+          outstandingPayable: Number(dealer?.outstandingBalance ?? 0),
+          creditLimit: Number(dealer?.creditLimit ?? 0),
+        },
+      });
+      return;
+    }
+
+    const [shopCustInflow, dealerInflow, supplierOutflow, supAgg, dealerAgg] = await Promise.all([
+      prisma.payment.aggregate({
+        where: {
+          direction: 'CUSTOMER_PAYMENT',
+          OR: [{ saleId: null }, { sale: { dealerId: null } }],
+        },
+        _sum: { amount: true },
+      }),
+      prisma.payment.aggregate({
+        where: { direction: 'DEALER_PAYMENT' },
+        _sum: { amount: true },
+      }),
+      prisma.payment.aggregate({
+        where: { direction: 'SUPPLIER_PAYMENT' },
+        _sum: { amount: true },
+      }),
+      prisma.supplier.aggregate({ _sum: { outstandingPayable: true } }),
+      prisma.dealer.aggregate({ _sum: { outstandingBalance: true } }),
+    ]);
+
+    const totalInflow =
+      Number(shopCustInflow._sum.amount ?? 0) + Number(dealerInflow._sum.amount ?? 0);
+    const totalOutflow = Number(supplierOutflow._sum.amount ?? 0);
+    const availableBalance = Number((totalInflow - totalOutflow).toFixed(2));
+
+    res.json({
+      success: true,
+      data: {
+        role: user.role,
+        totalInflow,
+        totalOutflow,
+        availableBalance,
+        outstandingPayable: Number(supAgg._sum.outstandingPayable ?? 0),
+        dealerReceivableDue: Number(dealerAgg._sum.outstandingBalance ?? 0),
+      },
+    });
+  }),
+);
 
 // Suppliers
 operationsRouter.get(
@@ -584,6 +702,9 @@ async function executeDealerTransferInTx(
     }>;
     notes: string | null;
     unitPriceOverrides?: Map<string, number>;
+    paidAmount?: number;
+    paymentMethod?: PaymentMethod;
+    paymentReference?: string | null;
   },
 ) {
   const dealer = await tx.dealer.findUnique({ where: { id: params.dealerId } });
@@ -621,12 +742,25 @@ async function executeDealerTransferInTx(
     totalAmount += unitPrice * groupUnits.length;
   }
 
+  const rawPaid = Number(params.paidAmount ?? 0);
+  const effectivePaid = Number.isNaN(rawPaid)
+    ? 0
+    : Math.min(totalAmount, Math.max(0, Number(rawPaid.toFixed(2))));
+  const effectiveMethod: PaymentMethod =
+    effectivePaid === 0 && !params.paymentMethod
+      ? 'CREDIT'
+      : params.paymentMethod ?? (effectivePaid >= totalAmount ? 'CASH' : 'CREDIT');
+  const unpaidCredit = Math.max(0, Number((totalAmount - effectivePaid).toFixed(2)));
+
   const createdTransfer = await tx.dealerTransfer.create({
     data: {
       transferNumber: generateDocNumber('TRF'),
       dealerId: params.dealerId,
       createdById: params.createdById,
       totalAmount,
+      paidAmount: effectivePaid,
+      paymentMethod: effectiveMethod,
+      paymentReference: params.paymentReference ?? null,
       notes: params.notes,
     },
   });
@@ -678,10 +812,29 @@ async function executeDealerTransferInTx(
     });
   }
 
-  await tx.dealer.update({
-    where: { id: params.dealerId },
-    data: { outstandingBalance: { increment: totalAmount } },
-  });
+  if (effectivePaid > 0) {
+    await tx.payment.create({
+      data: {
+        paymentNumber: generateDocNumber('PAY'),
+        direction: 'DEALER_PAYMENT',
+        amount: effectivePaid,
+        method: effectiveMethod === 'CREDIT' ? 'CASH' : effectiveMethod,
+        referenceNo: params.paymentReference ?? null,
+        notes: `Initial payment for Dealer Bill ${createdTransfer.transferNumber}`,
+        transferId: createdTransfer.id,
+        dealerId: params.dealerId,
+        recordedById: params.createdById,
+        paidAt: transferDate,
+      },
+    });
+  }
+
+  if (unpaidCredit > 0) {
+    await tx.dealer.update({
+      where: { id: params.dealerId },
+      data: { outstandingBalance: { increment: unpaidCredit } },
+    });
+  }
 
   return tx.dealerTransfer.findUnique({
     where: { id: createdTransfer.id },
@@ -731,6 +884,11 @@ operationsRouter.post(
         createdById: req.user!.userId,
         units,
         notes,
+        paidAmount: req.body?.paidAmount !== undefined ? Number(req.body.paidAmount) : 0,
+        paymentMethod: parsePaymentMethod(req.body?.paymentMethod, 'CREDIT'),
+        paymentReference: req.body?.paymentReference
+          ? String(req.body.paymentReference).trim()
+          : null,
       });
     });
 
@@ -840,12 +998,19 @@ operationsRouter.post(
     }
     const productMap = new Map(products.map((p) => [p.id, p]));
     const notes = req.body?.notes ? String(req.body.notes).trim() : null;
+    const paymentMethod = parsePaymentMethod(req.body?.paymentMethod, 'CREDIT');
+    const rawProposedPaid = Number(req.body?.proposedPaidAmount ?? 0);
+    if (Number.isNaN(rawProposedPaid) || rawProposedPaid < 0) {
+      throw new HttpError(400, 'Proposed paid amount cannot be negative');
+    }
 
     const created = await prisma.dealerStockRequest.create({
       data: {
         requestNumber: generateDocNumber('REQ'),
         dealerId,
         requestedById: user.userId,
+        paymentMethod,
+        proposedPaidAmount: paymentMethod === 'CREDIT' && req.body?.proposedPaidAmount === undefined ? 0 : rawProposedPaid,
         notes,
         items: {
           create: productIds.map((productId) => {
@@ -880,6 +1045,17 @@ operationsRouter.patch(
     const requestId = String(req.params.id);
     const reviewNotes = req.body?.reviewNotes ? String(req.body.reviewNotes).trim() : null;
     const rawOverrides = Array.isArray(req.body?.items) ? req.body.items : null;
+    const hasPaidOverride = req.body?.paidAmount !== undefined && String(req.body.paidAmount).trim() !== '';
+    const paidOverride = hasPaidOverride ? Number(req.body.paidAmount) : undefined;
+    if (paidOverride !== undefined && (Number.isNaN(paidOverride) || paidOverride < 0)) {
+      throw new HttpError(400, 'Paid amount cannot be negative');
+    }
+    const methodOverride = req.body?.paymentMethod
+      ? parsePaymentMethod(req.body.paymentMethod)
+      : undefined;
+    const paymentReference = req.body?.paymentReference
+      ? String(req.body.paymentReference).trim()
+      : null;
 
     const overridesByKey = new Map<string, { quantity?: number; unitPrice?: number }>();
     if (rawOverrides) {
@@ -980,6 +1156,10 @@ operationsRouter.patch(
         units: allocatedUnits,
         notes: reviewNotes || stockReq.notes || `Approved request ${stockReq.requestNumber}`,
         unitPriceOverrides,
+        paidAmount:
+          paidOverride !== undefined ? paidOverride : Number(stockReq.proposedPaidAmount ?? 0),
+        paymentMethod: methodOverride ?? stockReq.paymentMethod,
+        paymentReference,
       });
 
       const updatedReq = await tx.dealerStockRequest.update({
@@ -1112,11 +1292,12 @@ operationsRouter.get(
 
     const scopedDealerId = user.role === USER_ROLES.DEALER ? user.dealerId! : undefined;
     const searchWhere = buildCustomerSearchWhere(q, scopedDealerId);
-    const dealerScope = scopedDealerId ? getDealerCustomerScope(scopedDealerId) : undefined;
-    const where: Prisma.CustomerWhereInput | undefined =
-      dealerScope && searchWhere
-        ? { AND: [dealerScope, searchWhere] }
-        : dealerScope ?? searchWhere;
+    const scopeWhere = scopedDealerId
+      ? getDealerCustomerScope(scopedDealerId)
+      : getShopCustomerScope();
+    const where: Prisma.CustomerWhereInput = searchWhere
+      ? { AND: [scopeWhere, searchWhere] }
+      : scopeWhere;
 
     const customers = await prisma.customer.findMany({
       where,
@@ -1125,7 +1306,7 @@ operationsRouter.get(
       include: {
         _count: buildCustomerCountInclude(scopedDealerId),
         warranties: {
-          ...(scopedDealerId ? { where: { sale: { dealerId: scopedDealerId } } } : {}),
+          where: scopedDealerId ? { sale: { dealerId: scopedDealerId } } : { sale: { dealerId: null } },
           orderBy: { createdAt: 'desc' },
           take: 25,
           include: {
@@ -1169,10 +1350,10 @@ operationsRouter.get(
       res.json({ success: true, data: [] });
       return;
     }
-    const where =
+    const where: Prisma.SaleWhereInput =
       req.user!.role === USER_ROLES.DEALER && req.user!.dealerId
         ? { dealerId: req.user!.dealerId }
-        : {};
+        : { dealerId: null };
 
     const sales = await prisma.sale.findMany({
       where,
@@ -1345,8 +1526,8 @@ operationsRouter.post(
         if (isDealerSale) {
           if (unit.status !== 'WITH_DEALER' || unit.dealerId !== user.dealerId) {
             throw new HttpError(
-              400,
-              `Unit ${unit.serialNumber} is not in your dealer stock (status: ${unit.status})`,
+              403,
+              `Barcode "${unit.barcode || unit.serialNumber}" is not assigned to your Dealer Stock (status: ${unit.status}). Only Owner can sell Shop barcodes.`,
             );
           }
         } else if (unit.status !== 'IN_SHOP_STOCK' || unit.locationType !== 'SHOP') {
@@ -1386,12 +1567,28 @@ operationsRouter.post(
         subtotal += Number(product.retailPrice) * groupUnits.length;
       }
 
+      if (discount > subtotal) {
+        throw new HttpError(
+          400,
+          `Discount (₹${discount.toFixed(2)}) cannot exceed subtotal (₹${subtotal.toFixed(2)})`,
+        );
+      }
+
       const taxableValue = Math.max(0, subtotal - discount);
       const taxAmount =
         taxPercent !== undefined
           ? Number(((taxableValue * taxPercent) / 100).toFixed(2))
           : taxAmountInput;
       const totalAmount = Number((taxableValue + taxAmount).toFixed(2));
+      if (
+        paidAmountInput !== undefined &&
+        (Number.isNaN(paidAmountInput) || paidAmountInput < 0 || paidAmountInput > totalAmount + 0.01)
+      ) {
+        throw new HttpError(
+          400,
+          `Paid amount must be between ₹0 and Final Pay (₹${totalAmount.toFixed(2)})`,
+        );
+      }
       const defaultPaid = paymentMethod === 'CREDIT' ? 0 : totalAmount;
       const paidAmount =
         paidAmountInput !== undefined
@@ -1457,7 +1654,24 @@ operationsRouter.post(
           const scannedBarcode =
             unitBarcodesMap.get(unit.serialNumber.toUpperCase()) ??
             (unit.barcode ? unitBarcodesMap.get(unit.barcode.toUpperCase()) : undefined);
-          const finalBarcode = scannedBarcode ?? unit.barcode ?? unit.serialNumber;
+
+          if (isDealerSale) {
+            const assignedCode = (unit.barcode ?? unit.serialNumber).toUpperCase();
+            if (
+              scannedBarcode &&
+              scannedBarcode.toUpperCase() !== assignedCode &&
+              scannedBarcode.toUpperCase() !== unit.serialNumber.toUpperCase()
+            ) {
+              throw new HttpError(
+                403,
+                `Barcode "${scannedBarcode}" is not assigned to your Dealer Stock by Owner. Only sell battery barcodes given to you by Owner.`,
+              );
+            }
+          }
+
+          const finalBarcode = isDealerSale
+            ? unit.barcode ?? unit.serialNumber
+            : scannedBarcode ?? unit.barcode ?? unit.serialNumber;
           const scannedPhoto =
             unitBarcodePhotosMap.get(unit.serialNumber.toUpperCase()) ??
             (unit.barcode ? unitBarcodePhotosMap.get(unit.barcode.toUpperCase()) : undefined);
@@ -1570,10 +1784,10 @@ operationsRouter.get(
       res.json({ success: true, data: [] });
       return;
     }
-    const where =
+    const where: Prisma.InvoiceWhereInput =
       req.user!.role === USER_ROLES.DEALER && req.user!.dealerId
         ? { sale: { dealerId: req.user!.dealerId } }
-        : {};
+        : { sale: { dealerId: null } };
 
     const invoices = await prisma.invoice.findMany({
       where,
@@ -1650,6 +1864,12 @@ operationsRouter.get(
     ) {
       throw new HttpError(403, 'Access denied to this invoice');
     }
+    if (req.user!.role !== USER_ROLES.DEALER && invoice.sale.dealerId !== null) {
+      throw new HttpError(
+        403,
+        'This customer bill belongs to a Dealer retail sale and is private to that Dealer.',
+      );
+    }
 
     const unitBarcodes = await buildInvoiceUnitBarcodes(invoice.sale);
     const billPublicUrl = `${buildRequestOrigin(req)}/invoice/${encodeURIComponent(invoice.invoiceNumber)}`;
@@ -1699,6 +1919,12 @@ operationsRouter.get(
     ) {
       throw new HttpError(403, 'Access denied to this invoice');
     }
+    if (req.user!.role !== USER_ROLES.DEALER && invoice.sale.dealerId !== null) {
+      throw new HttpError(
+        403,
+        'This customer bill belongs to a Dealer retail sale and is private to that Dealer.',
+      );
+    }
 
     const unitBarcodes = await buildInvoiceUnitBarcodes(invoice.sale);
     const billPublicUrl = `${buildRequestOrigin(req)}/invoice/${encodeURIComponent(invoice.invoiceNumber)}`;
@@ -1728,10 +1954,10 @@ operationsRouter.get(
       res.json({ success: true, data: [] });
       return;
     }
-    const dealerFilter =
+    const dealerFilter: Prisma.SaleWhereInput =
       req.user!.role === USER_ROLES.DEALER && req.user!.dealerId
         ? { dealerId: req.user!.dealerId }
-        : {};
+        : { dealerId: null };
 
     const creditInvoices = await prisma.invoice.findMany({
       where: {
@@ -1805,6 +2031,12 @@ operationsRouter.patch(
     ) {
       throw new HttpError(403, 'Access denied to this invoice');
     }
+    if (req.user!.role !== USER_ROLES.DEALER && invoice.sale.dealerId !== null) {
+      throw new HttpError(
+        403,
+        'This customer bill belongs to a Dealer retail sale and is private to that Dealer.',
+      );
+    }
 
     let nextDueDate: Date;
     if (snoozeDays > 0) {
@@ -1836,7 +2068,7 @@ operationsRouter.get(
       res.json({ success: true, data: [] });
       return;
     }
-    const where =
+    const where: Prisma.PaymentWhereInput =
       req.user!.role === USER_ROLES.DEALER && req.user!.dealerId
         ? {
             OR: [
@@ -1844,7 +2076,13 @@ operationsRouter.get(
               { sale: { dealerId: req.user!.dealerId } },
             ],
           }
-        : {};
+        : {
+            OR: [
+              { direction: { in: ['DEALER_PAYMENT', 'SUPPLIER_PAYMENT'] } },
+              { direction: 'CUSTOMER_PAYMENT', saleId: null },
+              { direction: 'CUSTOMER_PAYMENT', sale: { dealerId: null } },
+            ],
+          };
 
     const payments = await prisma.payment.findMany({
       where,
@@ -1998,10 +2236,11 @@ operationsRouter.get(
     ] = await Promise.all([
       prisma.sale.groupBy({
         by: ['saleChannel'],
+        where: { dealerId: null },
         _sum: { totalAmount: true, paidAmount: true },
         _count: true,
       }),
-      prisma.sale.aggregate({ _sum: { totalAmount: true }, _count: true }),
+      prisma.sale.aggregate({ where: { dealerId: null }, _sum: { totalAmount: true }, _count: true }),
       prisma.purchase.aggregate({ _sum: { totalAmount: true }, _count: true }),
       prisma.batteryProduct.findMany({
         include: { company: true },

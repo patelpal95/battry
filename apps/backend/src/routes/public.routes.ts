@@ -271,7 +271,7 @@ publicRouter.get(
             ${b.barcodePhotoUrl ? `<img class="bc-photo" src="${b.barcodePhotoUrl}" alt="Captured Barcode Photo for ${escapeHtml(b.barcode)}" />` : ''}
             <div class="bc-meta">
               <div class="bc-title">${escapeHtml(b.productName)} <span class="bc-pill">BARCODE ${escapeHtml(b.warrantyStatus || 'ACTIVE')}</span></div>
-              <div><strong>Barcode:</strong> <code>${escapeHtml(b.barcode)}</code> • <strong>Serial:</strong> <code>${escapeHtml(b.serialNumber)}</code></div>
+              <div><strong>Serial Number:</strong> <code>${escapeHtml(b.serialNumber)}</code>${b.barcode && b.barcode !== b.serialNumber ? ` • <strong>Barcode:</strong> <code>${escapeHtml(b.barcode)}</code>` : ''}</div>
               <div><strong>Buyer:</strong> ${escapeHtml(s.customer.fullName)} (${escapeHtml(s.customer.phone)})</div>
               ${b.warrantyNumber ? `<div><strong>Warranty:</strong> ${escapeHtml(b.warrantyNumber)} (${b.durationMonths} Months, valid until ${b.endDate ? new Date(b.endDate).toDateString() : ''})</div>` : ''}
             </div>
@@ -299,12 +299,6 @@ publicRouter.get(
           <td>${escapeHtml(p.referenceNo || '—')}</td>
           <td style="text-align:right"><strong>₹${Number(p.amount).toFixed(2)}</strong></td>
         </tr>`,
-      )
-      .join('');
-
-    const warrantyRows = s.warranties
-      .map(
-        (w) => `<li><strong>${escapeHtml(w.warrantyNumber)}</strong> (${escapeHtml(w.batteryUnit.serialNumber)}) — ${w.durationMonths} months • Valid until ${new Date(w.endDate).toDateString()}</li>`,
       )
       .join('');
 
@@ -388,7 +382,7 @@ publicRouter.get(
         <div class="trow"><span>Tax / GST</span><span>₹${Number(s.taxAmount).toFixed(2)}</span></div>
         <div class="trow grand"><span>Total Bill</span><span>₹${Number(s.totalAmount).toFixed(2)}</span></div>
         <div class="trow"><span>Paid</span><span>₹${Number(s.paidAmount).toFixed(2)}</span></div>
-        <div class="trow"><span>${balanceDue > 0 ? 'Credit / Balance Due (Baki)' : 'Balance Due'}</span><span style="color:${balanceDue > 0 ? '#B91C1C' : '#047857'}"><strong>₹${balanceDue.toFixed(2)}</strong></span></div>
+        <div class="trow"><span>${balanceDue > 0 ? 'Credit / Balance Due' : 'Balance Due'}</span><span style="color:${balanceDue > 0 ? '#B91C1C' : '#047857'}"><strong>₹${balanceDue.toFixed(2)}</strong></span></div>
       </div>
 
       ${paymentRows ? `<h3>Payment History</h3><table><thead><tr><th>Payment #</th><th>Date</th><th>Method</th><th>Reference</th><th style="text-align:right">Amount</th></tr></thead><tbody>${paymentRows}</tbody></table>` : ''}
@@ -400,7 +394,6 @@ publicRouter.get(
         </div>
         <div id="bcList" class="barcode-list">
           ${barcodeCardsHtml}
-          ${warrantyRows ? `<h4 style="margin:12px 0 6px">Activated Warranties</h4><ul>${warrantyRows}</ul>` : ''}
         </div>
       </div>
     </div>

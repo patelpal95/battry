@@ -1,30 +1,77 @@
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { ErpColors } from '@/theme/colors';
 
-interface SegmentOption<T extends string> {
+export interface SegmentOption<T extends string> {
   value: T;
   label: string;
+  icon?: keyof typeof Ionicons.glyphMap;
 }
 
 interface SegmentedBarProps<T extends string> {
   options: Array<SegmentOption<T>>;
   value: T;
   onChange: (next: T) => void;
+  variant?: 'auto' | 'grid' | 'compact';
 }
 
 export function SegmentedBar<T extends string>({
   options,
   value,
   onChange,
+  variant = 'auto',
 }: SegmentedBarProps<T>) {
+  const useGrid =
+    variant === 'grid' ||
+    (variant === 'auto' &&
+      options.length >= 4 &&
+      options.some((opt) => Boolean(opt.icon) || opt.label.length > 10));
+
+  if (useGrid) {
+    return (
+      <View style={styles.grid}>
+        {options.map((opt) => {
+          const active = opt.value === value;
+          return (
+            <Pressable
+              key={opt.value}
+              onPress={() => onChange(opt.value)}
+              style={({ pressed }) => [
+                styles.gridTile,
+                active && styles.gridTileActive,
+                pressed && !active && styles.gridTilePressed,
+              ]}
+            >
+              {opt.icon ? (
+                <View style={[styles.gridIconWrap, active && styles.gridIconWrapActive]}>
+                  <Ionicons
+                    name={opt.icon}
+                    size={15}
+                    color={active ? '#FFFFFF' : ErpColors.primary}
+                  />
+                </View>
+              ) : null}
+              <Text
+                style={[styles.gridLabel, active && styles.labelActive]}
+                numberOfLines={1}
+                adjustsFontSizeToFit
+                minimumFontScale={0.85}
+              >
+                {opt.label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+    );
+  }
+
+  const singleRow = options.length <= 3;
+
   return (
     <View style={styles.track}>
-      <ScrollView
-        horizontal
-        showsHorizontalScrollIndicator={false}
-        contentContainerStyle={styles.row}
-      >
+      <View style={styles.row}>
         {options.map((opt) => {
           const active = opt.value === value;
           return (
@@ -33,15 +80,21 @@ export function SegmentedBar<T extends string>({
               onPress={() => onChange(opt.value)}
               style={({ pressed }) => [
                 styles.chip,
+                singleRow && styles.chipEqual,
                 active && styles.chipActive,
                 pressed && !active && styles.chipPressed,
               ]}
             >
-              <Text style={[styles.label, active && styles.labelActive]}>{opt.label}</Text>
+              <Text
+                style={[styles.label, active && styles.labelActive]}
+                numberOfLines={1}
+              >
+                {opt.label}
+              </Text>
             </Pressable>
           );
         })}
-      </ScrollView>
+      </View>
     </View>
   );
 }
@@ -97,21 +150,81 @@ export function KpiBox({
 }
 
 const styles = StyleSheet.create({
-  track: {
+  grid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  gridTile: {
+    flexBasis: '48%',
+    flexGrow: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    minHeight: 44,
+    borderRadius: 14,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
     backgroundColor: '#FFFFFF',
-    borderRadius: 16,
-    padding: 5,
     borderWidth: 1,
-    borderColor: ErpColors.border,
+    borderColor: ErpColors.primaryBorder,
+    shadowColor: '#0F172A',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.04,
+    shadowRadius: 6,
+    elevation: 1,
+  },
+  gridTileActive: {
+    backgroundColor: ErpColors.primary,
+    borderColor: ErpColors.primaryDark,
+    shadowColor: ErpColors.primary,
+    shadowOpacity: 0.24,
+    elevation: 3,
+  },
+  gridTilePressed: {
+    backgroundColor: ErpColors.primarySoft,
+  },
+  gridIconWrap: {
+    width: 26,
+    height: 26,
+    borderRadius: 8,
+    backgroundColor: ErpColors.primarySoft,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  gridIconWrapActive: {
+    backgroundColor: 'rgba(255, 255, 255, 0.2)',
+  },
+  gridLabel: {
+    flex: 1,
+    fontSize: 13,
+    fontWeight: '700',
+    color: ErpColors.textPrimary,
+  },
+  track: {
+    backgroundColor: ErpColors.primarySoft,
+    borderRadius: 14,
+    padding: 4,
+    borderWidth: 1,
+    borderColor: ErpColors.primaryBorder,
   },
   row: {
-    gap: 6,
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 4,
   },
   chip: {
-    borderRadius: 12,
-    paddingHorizontal: 14,
+    flexGrow: 1,
+    minWidth: 64,
+    borderRadius: 10,
+    paddingHorizontal: 10,
     paddingVertical: 9,
+    alignItems: 'center',
+    justifyContent: 'center',
     backgroundColor: 'transparent',
+  },
+  chipEqual: {
+    flex: 1,
   },
   chipActive: {
     backgroundColor: ErpColors.primary,
@@ -122,12 +235,13 @@ const styles = StyleSheet.create({
     elevation: 2,
   },
   chipPressed: {
-    backgroundColor: ErpColors.primarySoft,
+    backgroundColor: 'rgba(29, 78, 216, 0.08)',
   },
   label: {
     fontSize: 13,
     fontWeight: '700',
     color: ErpColors.textSecondary,
+    textAlign: 'center',
   },
   labelActive: {
     color: '#FFFFFF',
